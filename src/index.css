@@ -1,0 +1,217 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-porcelain: #FAFAF8;
+  --color-atmos: #F0F0F2;
+  --color-graphite: #141416;
+  --color-violet-electric: #6842FF;
+  --color-lavender: #EAE5FF;
+  --color-lime-pulse: #B8F36B;
+  --color-slate-muted: #777780;
+
+  --color-canvas: #FAFAF8;
+  --color-surface: #FFFFFF;
+  --color-brand: #6842FF;
+  --color-brand-soft: #EAE5FF;
+  --color-ink: #141416;
+  --color-muted: #5F5F68;
+  --color-success: #16A875;
+  --color-warning: #E09210;
+  --color-danger: #E5484D;
+}
+
+:root {
+  color-scheme: light;
+  --korte-bg: #FAFAF8;
+  --korte-surface: #FFFFFF;
+  --korte-surface-subtle: #F0F0F2;
+  --korte-border: rgba(20, 20, 22, 0.08);
+  --korte-border-strong: rgba(20, 20, 22, 0.14);
+  --korte-ink: #141416;
+  --korte-muted: #5F5F68;
+  --korte-brand: #6842FF;
+  --korte-brand-hover: #5631F0;
+  --korte-brand-soft: #EAE5FF;
+  --korte-lime: #B8F36B;
+  --korte-shadow: 0 1px 2px rgba(20, 20, 22, 0.04), 0 10px 30px -16px rgba(20, 20, 22, 0.10);
+  --korte-shadow-float: 0 18px 46px -18px rgba(20, 20, 22, 0.18), 0 2px 6px rgba(20, 20, 22, 0.05);
+}
+
+.dark {
+  color-scheme: dark;
+  --korte-bg: #0E0E11;
+  --korte-surface: #141416;
+  --korte-surface-subtle: #1D1D22;
+  --korte-border: rgba(255, 255, 255, 0.09);
+  --korte-border-strong: rgba(255, 255, 255, 0.16);
+  --korte-ink: #F5F5F7;
+  --korte-muted: #A0A0AA;
+  --korte-brand: #7C5BFF;
+  --korte-brand-hover: #6842FF;
+  --korte-brand-soft: rgba(234, 229, 255, 0.12);
+  --korte-lime: #B8F36B;
+  --korte-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 28px -14px rgba(0, 0, 0, 0.5);
+  --korte-shadow-float: 0 20px 50px -16px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+html {
+  scroll-behavior: smooth;
+  font-family: var(--font-sans);
+  background-color: var(--korte-bg);
+  color: var(--korte-ink);
+  overflow-x: clip;
+}
+
+body {
+  background-color: var(--korte-bg);
+  color: var(--korte-ink);
+  overflow-x: clip;
+  min-height: 100dvh;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+}
+
+.dark body {
+  letter-spacing: 0.006em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.korte-surface {
+  background-color: var(--korte-surface);
+  border: 1px solid var(--korte-border);
+}
+
+.korte-float {
+  background-color: color-mix(in srgb, var(--korte-surface) 88%, transparent);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid var(--korte-border);
+  box-shadow: var(--korte-shadow-float);
+}
+
+.korte-input {
+  background-color: var(--korte-surface);
+  border: 1px solid var(--korte-border-strong);
+  color: var(--korte-ink);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.korte-input:focus {
+  outline: none;
+  border-color: var(--korte-brand);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--korte-brand) 18%, transparent);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Signature diagonal blade-cut surface accent */
+.blade-grid-bg {
+  background-image: linear-gradient(
+      115deg,
+      transparent 49.5%,
+      rgba(104, 66, 255, 0.05) 49.5%,
+      rgba(104, 66, 255, 0.05) 50.5%,
+      transparent 50.5%
+    );
+  background-size: 96px 96px;
+}
+
+.dark .blade-grid-bg {
+  background-image: linear-gradient(
+      115deg,
+      transparent 49.5%,
+      rgba(234, 229, 255, 0.04) 49.5%,
+      rgba(234, 229, 255, 0.04) 50.5%,
+      transparent 50.5%
+    );
+  background-size: 96px 96px;
+}
+
+/* Editorial underline shimmer for hero highlight word */
+@keyframes creatingUnderline {
+  0% {
+    transform: scaleX(0);
+    opacity: 0.4;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+.creating-underline {
+  transform-origin: left center;
+  animation: creatingUnderline 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.25s both;
+}
+
+/* Subtle orbit animation for IBarbear Intelligence Orb */
+@keyframes orbSpinSlow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes orbSpinReverse {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}
+
+.orb-ring-a {
+  transform-origin: 50% 50%;
+  animation: orbSpinSlow 24s linear infinite;
+}
+
+.orb-ring-b {
+  transform-origin: 50% 50%;
+  animation: orbSpinReverse 32s linear infinite;
+}
+
+/* Ticket perforation visual without nested borders */
+.ticket-notch-left,
+.ticket-notch-right {
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background-color: var(--korte-bg);
+}
+
+@keyframes bladeSweep {
+  0% { transform: translateX(-100%) skewX(-18deg); opacity: 0; }
+  40% { opacity: 0.9; }
+  100% { transform: translateX(220%) skewX(-18deg); opacity: 0; }
+}
+
+.blade-loader-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, #6842FF, transparent);
+  animation: bladeSweep 1.25s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

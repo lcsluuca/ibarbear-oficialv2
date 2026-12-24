@@ -1,0 +1,546 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated owner or platform account linked to Firebase Auth or local credentials.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer", "description": "Numeric identifier preserved via legacyId parity." },
+        "legacyId": { "type": "integer" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["owner", "superadmin"] },
+        "emailVerified": { "type": "boolean" },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "tokenVersion": { "type": "integer" },
+        "failedLoginAttempts": { "type": "integer" },
+        "lockedUntil": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "name", "role", "emailVerified", "tokenVersion", "createdAt"]
+    },
+    "Barbershop": {
+      "title": "Barbershop",
+      "description": "Tenant barbershop root document with branding, hours, subscription status, and sandbox flags.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "legacyId": { "type": "integer" },
+        "ownerId": { "type": "integer" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "slug": { "type": "string", "maxLength": 120, "pattern": "^[a-z0-9-]+$" },
+        "description": { "type": "string", "maxLength": 1000 },
+        "accentColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "themeStyle": { "type": "string", "maxLength": 40 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "isDemo": { "type": "boolean" },
+        "isSandbox": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "plan": { "type": "string", "enum": ["trial", "monthly", "annual"] },
+        "subscriptionStatus": { "type": "string", "maxLength": 40 },
+        "subscriptionExpiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "slug", "plan", "subscriptionStatus", "subscriptionExpiresAt", "createdAt"]
+    },
+    "Member": {
+      "title": "Member",
+      "description": "Team member and granular RBAC permissions bound to a barbershop.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "userId": { "type": "integer" },
+        "professionalId": { "type": "integer" },
+        "name": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["owner", "manager", "financial", "auditor", "reception", "barber"] },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "name", "email", "role", "isActive", "createdAt"]
+    },
+    "Professional": {
+      "title": "Professional",
+      "description": "Barber or specialist profile with commission configuration and working schedule.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "name": { "type": "string", "maxLength": 120 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "commissionRate": { "type": "integer" },
+        "cardFeeRate": { "type": "integer" },
+        "deductCardFee": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "name", "commissionRate", "isActive", "createdAt"]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "CRM customer profile scoped strictly inside a tenant barbershop.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "name": { "type": "string", "maxLength": 120 },
+        "whatsapp": { "type": "string", "maxLength": 32 },
+        "normalizedPhone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "creditBalanceCents": { "type": "integer" },
+        "promoConsent": { "type": "boolean" },
+        "photoConsent": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "inactive", "blocked"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "name", "whatsapp", "normalizedPhone", "status", "createdAt"]
+    },
+    "Service": {
+      "title": "Service",
+      "description": "Service catalog item priced in integer cents with duration in minutes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "name": { "type": "string", "maxLength": 120 },
+        "priceCents": { "type": "integer" },
+        "durationMinutes": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "name", "priceCents", "durationMinutes", "isActive", "createdAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Retail product with integer stock tracking and storefront visibility flags.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "name": { "type": "string", "maxLength": 120 },
+        "costCents": { "type": "integer" },
+        "priceCents": { "type": "integer" },
+        "stockQuantity": { "type": "integer" },
+        "minStock": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "showOnPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "name", "priceCents", "stockQuantity", "isActive", "createdAt"]
+    },
+    "Appointment": {
+      "title": "Appointment",
+      "description": "Scheduled appointment with immutable service snapshots and conflict metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "code": { "type": "string", "maxLength": 32 },
+        "barbershopId": { "type": "integer" },
+        "professionalId": { "type": "integer" },
+        "serviceId": { "type": "integer" },
+        "clientId": { "type": "integer" },
+        "priceCentsSnapshot": { "type": "integer" },
+        "durationMinutesSnapshot": { "type": "integer" },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "startMinutes": { "type": "integer" },
+        "endMinutes": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "in_progress", "awaiting_payment", "completed", "canceled", "no_show"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "barbershopId", "professionalId", "serviceId", "date", "startMinutes", "endMinutes", "status", "createdAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Comanda or POS sale header stored with integer cent totals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "code": { "type": "string", "maxLength": 32 },
+        "type": { "type": "string", "enum": ["tab", "pos"] },
+        "status": { "type": "string", "enum": ["open", "in_progress", "awaiting_payment", "partial", "paid", "canceled", "refunded"] },
+        "subtotalCents": { "type": "integer" },
+        "discountCents": { "type": "integer" },
+        "totalCents": { "type": "integer" },
+        "paidCents": { "type": "integer" },
+        "refundedCents": { "type": "integer" },
+        "balanceCents": { "type": "integer" },
+        "effectiveDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "code", "type", "status", "totalCents", "paidCents", "balanceCents", "effectiveDate", "createdAt"]
+    },
+    "OrderItem": {
+      "title": "OrderItem",
+      "description": "Line item belonging to an order with unit cost, commission snapshot, and return tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "orderId": { "type": "integer" },
+        "itemType": { "type": "string", "enum": ["service", "product"] },
+        "quantity": { "type": "integer" },
+        "unitPriceCents": { "type": "integer" },
+        "totalCents": { "type": "integer" },
+        "commissionCents": { "type": "integer" },
+        "returnedQuantity": { "type": "integer" },
+        "restockedQuantity": { "type": "integer" }
+      },
+      "required": ["barbershopId", "orderId", "itemType", "quantity", "unitPriceCents", "totalCents"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Individual split or single payment record linked to an order and cash register.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "orderId": { "type": "integer" },
+        "cashRegisterId": { "type": "integer" },
+        "method": { "type": "string", "maxLength": 32 },
+        "amountCents": { "type": "integer" },
+        "appliedPaymentCents": { "type": "integer" },
+        "tenderedCents": { "type": "integer" },
+        "changeCents": { "type": "integer" },
+        "refundedCents": { "type": "integer" },
+        "netAmountCents": { "type": "integer" },
+        "status": { "type": "string", "enum": ["active", "refunded"] },
+        "paidAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "orderId", "method", "amountCents", "netAmountCents", "status", "paidAt"]
+    },
+    "CashRegister": {
+      "title": "CashRegister",
+      "description": "Cash register session with blind closing, denominations, and divergence audit.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "code": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openingBalanceCents": { "type": "integer" },
+        "expectedCashCents": { "type": "integer" },
+        "countedCashCents": { "type": "integer" },
+        "divergenceCents": { "type": "integer" },
+        "openedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "code", "status", "openingBalanceCents", "openedAt"]
+    },
+    "CashMovement": {
+      "title": "CashMovement",
+      "description": "Immutable cash movement entry inside a cash register.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "cashRegisterId": { "type": "integer" },
+        "type": { "type": "string", "maxLength": 32 },
+        "method": { "type": "string", "maxLength": 32 },
+        "amountCents": { "type": "integer" },
+        "netAmountCents": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "cashRegisterId", "type", "method", "amountCents", "createdAt"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Inventory ledger movement per product.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "productId": { "type": "integer" },
+        "type": { "type": "string", "enum": ["in", "out", "adjustment"] },
+        "quantity": { "type": "integer" },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "productId", "type", "quantity", "createdAt"]
+    },
+    "Commission": {
+      "title": "Commission",
+      "description": "Commission payout batch or rule scoped to a barbershop.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "code": { "type": "string", "maxLength": 32 },
+        "professionalId": { "type": "integer" },
+        "netPayoutCents": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "paid", "canceled"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "code", "professionalId", "netPayoutCents", "status", "createdAt"]
+    },
+    "FinancialEntry": {
+      "title": "FinancialEntry",
+      "description": "Account payable, receivable, or recurring expense entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "kind": { "type": "string", "enum": ["payable", "receivable"] },
+        "description": { "type": "string", "maxLength": 240 },
+        "amountCents": { "type": "integer" },
+        "paidAmountCents": { "type": "integer" },
+        "competenceDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "dueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "status": { "type": "string", "enum": ["pending", "partial", "paid", "overdue", "canceled"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "kind", "description", "amountCents", "competenceDate", "dueDate", "status", "createdAt"]
+    },
+    "Goal": {
+      "title": "Goal",
+      "description": "Financial target for shop or professional.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "scope": { "type": "string", "enum": ["shop", "professional"] },
+        "metric": { "type": "string", "maxLength": 40 },
+        "periodKey": { "type": "string", "maxLength": 20 },
+        "targetValue": { "type": "integer" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["barbershopId", "scope", "metric", "periodKey", "targetValue", "isActive"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable operational audit record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "module": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 120 },
+        "entityType": { "type": "string", "maxLength": 64 },
+        "entityId": { "type": "string", "maxLength": 120 },
+        "isSandbox": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["module", "action", "entityType", "createdAt"]
+    },
+    "IntegrityCheck": {
+      "title": "IntegrityCheck",
+      "description": "Saved report of the 40 automated financial integrity controls.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "overallStatus": { "type": "string", "enum": ["ok", "warning", "critical"] },
+        "okCount": { "type": "integer" },
+        "warningCount": { "type": "integer" },
+        "criticalCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "overallStatus", "okCount", "createdAt"]
+    },
+    "FinancialSummary": {
+      "title": "FinancialSummary",
+      "description": "Incremental daily/monthly KPI and DRE rollup for Spark read efficiency.",
+      "type": "object",
+      "properties": {
+        "barbershopId": { "type": "integer" },
+        "periodKey": { "type": "string", "maxLength": 20 },
+        "grossRevenueCents": { "type": "integer" },
+        "netRevenueCents": { "type": "integer" },
+        "expensesCents": { "type": "integer" },
+        "commissionsCents": { "type": "integer" },
+        "ordersCount": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "periodKey", "grossRevenueCents", "netRevenueCents", "updatedAt"]
+    },
+    "Setting": {
+      "title": "Setting",
+      "description": "Operational lock or configuration document scoped to a barbershop (e.g. activeCashRegister, sequences).",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["key", "updatedAt"]
+    },
+    "SlotReservation": {
+      "title": "SlotReservation",
+      "description": "Deterministic transactional reservation doc guaranteeing exclusive professional scheduling.",
+      "type": "object",
+      "properties": {
+        "barbershopId": { "type": "integer" },
+        "professionalId": { "type": "integer" },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "slots": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "professionalId", "date", "updatedAt"]
+    },
+    "Session": {
+      "title": "Session",
+      "description": "Persisted revocable session record keyed by jti.",
+      "type": "object",
+      "properties": {
+        "jti": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "integer" },
+        "adminAccountId": { "type": "integer" },
+        "kind": { "type": "string", "enum": ["user", "superadmin"] },
+        "tokenVersion": { "type": "integer" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jti", "kind", "tokenVersion", "expiresAt", "createdAt"]
+    },
+    "AuthToken": {
+      "title": "AuthToken",
+      "description": "Single-use SHA-256 hashed verification or reset token.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "purpose": { "type": "string", "enum": ["verify_email", "reset_password", "change_email", "staff_invite"] },
+        "tokenHash": { "type": "string", "maxLength": 128 },
+        "attempts": { "type": "integer" },
+        "maxAttempts": { "type": "integer" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "usedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "purpose", "tokenHash", "expiresAt"]
+    },
+    "RateLimitBucket": {
+      "title": "RateLimitBucket",
+      "description": "Atomic request rate limiter bucket.",
+      "type": "object",
+      "properties": {
+        "bucketKey": { "type": "string", "maxLength": 180 },
+        "hits": { "type": "integer" },
+        "resetAt": { "type": "string", "format": "date-time" },
+        "blockedUntil": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bucketKey", "hits", "resetAt"]
+    },
+    "PlatformAdmin": {
+      "title": "PlatformAdmin",
+      "description": "Individual superadmin account with encrypted TOTP MFA state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "name": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["global_admin", "support_ops"] },
+        "mfaEnabled": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "tokenVersion": { "type": "integer" }
+      },
+      "required": ["email", "name", "role", "mfaEnabled", "isActive"]
+    },
+    "PlatformSetting": {
+      "title": "PlatformSetting",
+      "description": "Global platform key-value configuration.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 120 },
+        "value": { "type": "string", "maxLength": 2000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["key", "value", "updatedAt"]
+    },
+    "SubscriptionPayment": {
+      "title": "SubscriptionPayment",
+      "description": "SaaS subscription payment intent and Mercado Pago reconciliation record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "barbershopId": { "type": "integer" },
+        "plan": { "type": "string", "enum": ["monthly", "annual"] },
+        "amountCents": { "type": "integer" },
+        "status": { "type": "string", "maxLength": 40 },
+        "idempotencyKey": { "type": "string", "maxLength": 160 },
+        "mpPaymentId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "plan", "amountCents", "status", "idempotencyKey", "createdAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Normalized subscription state per barbershop.",
+      "type": "object",
+      "properties": {
+        "barbershopId": { "type": "integer" },
+        "plan": { "type": "string", "enum": ["trial", "monthly", "annual"] },
+        "status": { "type": "string", "maxLength": 40 },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barbershopId", "plan", "status", "expiresAt"]
+    },
+    "SystemLog": {
+      "title": "SystemLog",
+      "description": "Structured redaction-safe server observability log.",
+      "type": "object",
+      "properties": {
+        "correlationId": { "type": "string", "maxLength": 128 },
+        "level": { "type": "string", "enum": ["info", "warn", "error", "critical"] },
+        "category": { "type": "string", "maxLength": 64 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["level", "category", "message", "createdAt"]
+    },
+    "UniqueConstraint": {
+      "title": "UniqueConstraint",
+      "description": "Atomic lookup guard enforcing SQL-equivalent UNIQUE constraints inside Firestore transactions.",
+      "type": "object",
+      "properties": {
+        "scope": { "type": "string", "maxLength": 64 },
+        "value": { "type": "string", "maxLength": 200 },
+        "targetPath": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["scope", "value", "targetPath", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": { "$ref": "#/entities/User" }, "description": "User accounts (admin-managed)." },
+    "/barbershops/{barbershopId}": { "schema": { "$ref": "#/entities/Barbershop" }, "description": "Tenant barbershops." },
+    "/barbershops/{barbershopId}/members/{memberId}": { "schema": { "$ref": "#/entities/Member" }, "description": "Team RBAC memberships." },
+    "/barbershops/{barbershopId}/professionals/{professionalId}": { "schema": { "$ref": "#/entities/Professional" }, "description": "Barbers and specialists." },
+    "/barbershops/{barbershopId}/clients/{clientId}": { "schema": { "$ref": "#/entities/Client" }, "description": "CRM clients." },
+    "/barbershops/{barbershopId}/services/{serviceId}": { "schema": { "$ref": "#/entities/Service" }, "description": "Services offered." },
+    "/barbershops/{barbershopId}/products/{productId}": { "schema": { "$ref": "#/entities/Product" }, "description": "Retail products and stock." },
+    "/barbershops/{barbershopId}/appointments/{appointmentId}": { "schema": { "$ref": "#/entities/Appointment" }, "description": "Scheduled appointments." },
+    "/barbershops/{barbershopId}/orders/{orderId}": { "schema": { "$ref": "#/entities/Order" }, "description": "Comandas and POS sales." },
+    "/barbershops/{barbershopId}/orderItems/{itemId}": { "schema": { "$ref": "#/entities/OrderItem" }, "description": "Order line items." },
+    "/barbershops/{barbershopId}/payments/{paymentId}": { "schema": { "$ref": "#/entities/Payment" }, "description": "Order payment records." },
+    "/barbershops/{barbershopId}/cashRegisters/{cashRegisterId}": { "schema": { "$ref": "#/entities/CashRegister" }, "description": "Cash register sessions." },
+    "/barbershops/{barbershopId}/cashMovements/{movementId}": { "schema": { "$ref": "#/entities/CashMovement" }, "description": "Cash register ledger movements." },
+    "/barbershops/{barbershopId}/stockMovements/{movementId}": { "schema": { "$ref": "#/entities/StockMovement" }, "description": "Product inventory ledger." },
+    "/barbershops/{barbershopId}/commissions/{commissionId}": { "schema": { "$ref": "#/entities/Commission" }, "description": "Commission rules and payouts." },
+    "/barbershops/{barbershopId}/expenses/{expenseId}": { "schema": { "$ref": "#/entities/FinancialEntry" }, "description": "Recurring or operational expense entries." },
+    "/barbershops/{barbershopId}/receivables/{receivableId}": { "schema": { "$ref": "#/entities/FinancialEntry" }, "description": "Accounts receivable." },
+    "/barbershops/{barbershopId}/payables/{payableId}": { "schema": { "$ref": "#/entities/FinancialEntry" }, "description": "Accounts payable." },
+    "/barbershops/{barbershopId}/goals/{goalId}": { "schema": { "$ref": "#/entities/Goal" }, "description": "Financial goals." },
+    "/barbershops/{barbershopId}/auditLogs/{auditId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable tenant audit log." },
+    "/barbershops/{barbershopId}/financialSummaries/{summaryId}": { "schema": { "$ref": "#/entities/FinancialSummary" }, "description": "Incremental DRE/KPI summaries." },
+    "/barbershops/{barbershopId}/integrityChecks/{checkId}": { "schema": { "$ref": "#/entities/IntegrityCheck" }, "description": "Saved 40-check integrity reports." },
+    "/barbershops/{barbershopId}/settings/{settingId}": { "schema": { "$ref": "#/entities/Setting" }, "description": "Tenant settings, categories, gift cards, and active locks." },
+    "/barbershops/{barbershopId}/slotReservations/{slotId}": { "schema": { "$ref": "#/entities/SlotReservation" }, "description": "Transactional scheduling locks per professional and date." },
+    "/barbershops/{barbershopId}/clientNotes/{noteId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "CRM client activity notes." },
+    "/barbershops/{barbershopId}/clientPhotos/{photoId}": { "schema": { "$ref": "#/entities/Setting" }, "description": "CRM client photo metadata references (no raw Base64)." },
+    "/barbershops/{barbershopId}/idempotency/{keyHash}": { "schema": { "$ref": "#/entities/UniqueConstraint" }, "description": "Transactional idempotency guard records." },
+    "/barbershops/{barbershopId}/outbox/{eventId}": { "schema": { "$ref": "#/entities/SystemLog" }, "description": "Transactional outbox for external effects." },
+    "/platformAdmins/{adminId}": { "schema": { "$ref": "#/entities/PlatformAdmin" }, "description": "Superadmin individual accounts." },
+    "/platformSettings/{settingId}": { "schema": { "$ref": "#/entities/PlatformSetting" }, "description": "Global settings and counters." },
+    "/subscriptionPayments/{paymentId}": { "schema": { "$ref": "#/entities/SubscriptionPayment" }, "description": "SaaS subscription payments." },
+    "/subscriptions/{subscriptionId}": { "schema": { "$ref": "#/entities/Subscription" }, "description": "Tenant subscription state." },
+    "/systemLogs/{logId}": { "schema": { "$ref": "#/entities/SystemLog" }, "description": "Platform observability logs." },
+    "/supportTickets/{ticketId}": { "schema": { "$ref": "#/entities/SystemLog" }, "description": "Public contact and support tickets." },
+    "/clientErrorLogs/{logId}": { "schema": { "$ref": "#/entities/SystemLog" }, "description": "Sanitized frontend error diagnostics." },
+    "/sessions/{jti}": { "schema": { "$ref": "#/entities/Session" }, "description": "Revocable sessions keyed by jti." },
+    "/authTokens/{tokenHash}": { "schema": { "$ref": "#/entities/AuthToken" }, "description": "SHA-256 hashed single-use auth tokens." },
+    "/rateLimitBuckets/{bucketHash}": { "schema": { "$ref": "#/entities/RateLimitBucket" }, "description": "Multi-instance rate limiting buckets." },
+    "/uniqueConstraints/{constraintId}": { "schema": { "$ref": "#/entities/UniqueConstraint" }, "description": "Atomic uniqueness locks." }
+  }
+}

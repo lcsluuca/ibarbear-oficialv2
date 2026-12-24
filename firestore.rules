@@ -1,0 +1,214 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // -----------------------------------------------------------------------
+    // Global Safety Net (Default-Deny)
+    // -----------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-:.]+$');
+    }
+
+    // -----------------------------------------------------------------------
+    // Private Backend-Authoritative Collections (Admin SDK Only)
+    // Direct client SDK access is explicitly denied across every blueprint path.
+    // -----------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /barbershops/{barbershopId} {
+      allow get: if isValidId(barbershopId) && false;
+      allow list, create, update, delete: if false;
+
+      match /members/{memberId} {
+        allow get: if isValidId(barbershopId) && isValidId(memberId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /professionals/{professionalId} {
+        allow get: if isValidId(barbershopId) && isValidId(professionalId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /clients/{clientId} {
+        allow get: if isValidId(barbershopId) && isValidId(clientId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /services/{serviceId} {
+        allow get: if isValidId(barbershopId) && isValidId(serviceId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /products/{productId} {
+        allow get: if isValidId(barbershopId) && isValidId(productId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /appointments/{appointmentId} {
+        allow get: if isValidId(barbershopId) && isValidId(appointmentId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /orders/{orderId} {
+        allow get: if isValidId(barbershopId) && isValidId(orderId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /orderItems/{itemId} {
+        allow get: if isValidId(barbershopId) && isValidId(itemId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /payments/{paymentId} {
+        allow get: if isValidId(barbershopId) && isValidId(paymentId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /cashRegisters/{cashRegisterId} {
+        allow get: if isValidId(barbershopId) && isValidId(cashRegisterId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /cashMovements/{movementId} {
+        allow get: if isValidId(barbershopId) && isValidId(movementId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /stockMovements/{movementId} {
+        allow get: if isValidId(barbershopId) && isValidId(movementId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /commissions/{commissionId} {
+        allow get: if isValidId(barbershopId) && isValidId(commissionId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /expenses/{expenseId} {
+        allow get: if isValidId(barbershopId) && isValidId(expenseId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /receivables/{receivableId} {
+        allow get: if isValidId(barbershopId) && isValidId(receivableId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /payables/{payableId} {
+        allow get: if isValidId(barbershopId) && isValidId(payableId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /goals/{goalId} {
+        allow get: if isValidId(barbershopId) && isValidId(goalId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /auditLogs/{auditId} {
+        allow get: if isValidId(barbershopId) && isValidId(auditId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /financialSummaries/{summaryId} {
+        allow get: if isValidId(barbershopId) && isValidId(summaryId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /integrityChecks/{checkId} {
+        allow get: if isValidId(barbershopId) && isValidId(checkId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /settings/{settingId} {
+        allow get: if isValidId(barbershopId) && isValidId(settingId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /slotReservations/{slotId} {
+        allow get: if isValidId(barbershopId) && isValidId(slotId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /clientNotes/{noteId} {
+        allow get: if isValidId(barbershopId) && isValidId(noteId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /clientPhotos/{photoId} {
+        allow get: if isValidId(barbershopId) && isValidId(photoId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /idempotency/{keyHash} {
+        allow get: if isValidId(barbershopId) && isValidId(keyHash) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /outbox/{eventId} {
+        allow get: if isValidId(barbershopId) && isValidId(eventId) && false;
+        allow list, create, update, delete: if false;
+      }
+    }
+
+    match /platformAdmins/{adminId} {
+      allow get: if isValidId(adminId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /platformSettings/{settingId} {
+      allow get: if isValidId(settingId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /subscriptionPayments/{paymentId} {
+      allow get: if isValidId(paymentId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /systemLogs/{logId} {
+      allow get: if isValidId(logId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /clientErrorLogs/{logId} {
+      allow get: if isValidId(logId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /sessions/{jti} {
+      allow get: if isValidId(jti) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /authTokens/{tokenHash} {
+      allow get: if isValidId(tokenHash) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /rateLimitBuckets/{bucketHash} {
+      allow get: if isValidId(bucketHash) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /uniqueConstraints/{constraintId} {
+      allow get: if isValidId(constraintId) && false;
+      allow list, create, update, delete: if false;
+    }
+  }
+}
