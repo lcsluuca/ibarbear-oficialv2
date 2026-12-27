@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db } from '../db/index.ts';
-import { systemLogs } from '../db/schema.ts';
+import { getDatabaseContext } from '../database/repositories/factory.ts';
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'critical';
 export type LogCategory =
@@ -73,6 +72,8 @@ export interface LogEventInput {
   persist?: boolean;
 }
 
+let activePersists = 0;
+
 export function logStructured(input: LogEventInput): void {
   const redactedDetails = input.details
     ? (redactSensitiveData(input.details) as Record<string, unknown>)
@@ -105,25 +106,33 @@ export function logStructured(input: LogEventInput): void {
   const shouldPersist =
     input.persist ?? (input.level === 'warn' || input.level === 'error' || input.level === 'critical');
 
-  if (shouldPersist) {
-    void db
-      .insert(systemLogs)
-      .values({
-        correlationId: (input.correlationId || '').slice(0, 64),
-        level: input.level,
-        category: input.category,
-        route: (input.route || '').slice(0, 200),
-        method: (input.method || '').slice(0, 16),
-        statusCode: input.statusCode ?? null,
-        durationMs: input.durationMs ?? null,
-        message: safeMessage.slice(0, 500),
-        detailsJson: redactedDetails,
-        barbershopId: input.barbershopId ?? null,
-        userId: input.userId ?? null,
-      })
-      .catch(() => {
-        // Never fail application flow if log persistence fails (e.g. DB down or missing schema)
-      });
+  if (shouldPersist && activePersists < 12) {
+    activePersists += 1;
+    try {
+      const ctx = getDatabaseContext();
+      void ctx.telemetry
+        .recordSystemLog({
+          correlationId: (input.correlationId || '').slice(0, 64),
+          level: input.level,
+          category: input.category,
+          route: (input.route || '').slice(0, 200),
+          method: (input.method || '').slice(0, 16),
+          statusCode: input.statusCode ?? null,
+          durationMs: input.durationMs ?? null,
+          message: safeMessage.slice(0, 500),
+          detailsJson: redactedDetails,
+          barbershopId: input.barbershopId ?? null,
+          userId: input.userId ?? null,
+        })
+        .catch(() => {
+          // Never fail application flow if telemetry persistence fails
+        })
+        .finally(() => {
+          activePersists = Math.max(0, activePersists - 1);
+        });
+    } catch {
+      activePersists = Math.max(0, activePersists - 1);
+    }
   }
 }
 

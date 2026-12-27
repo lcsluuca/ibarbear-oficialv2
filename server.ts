@@ -5,28 +5,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from './src/db/index.ts';
-import {
-  appointments,
-  auditLogs,
-  barbershops,
-  cashRegisters,
-  clientActivityNotes,
-  clientCutPhotos,
-  clientErrorLogs,
-  clients,
-  DEFAULT_WEEKLY_SCHEDULE,
-  platformConfig,
-  products,
-  professionals,
-  services,
-  stockMovements,
-  subscriptionPayments,
-  supportTickets,
-  users,
-} from './src/db/schema.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from './src/db/schema.ts';
 import { DEMO_SLUG, ensureDemoTenant } from './src/db/demo-seed.ts';
 import {
   requireAuth,
@@ -47,45 +27,41 @@ import {
   createRateLimitMiddleware,
   RATE_LIMIT_POLICIES,
 } from './src/middleware/rateLimit.ts';
-import {
-  validateMercadoPagoPaymentMatch,
-  verifyMercadoPagoSignature,
-} from './src/utils/mercadopago.ts';
+import { verifyMercadoPagoSignature } from './src/utils/mercadopago.ts';
 import { registerAuthSecurityRoutes } from './src/server/authSecurityRoutes.ts';
 import { registerHealthAndSuperadminRoutes } from './src/server/superadminHealthRoutes.ts';
 import {
-  computeAvailableSlots,
   DEFAULT_TIMEZONE,
-  evaluatePasswordStrength,
-  findNextAvailableSlot,
-  getDayKey,
   getTodayKeyInZone,
-  getZonedDateParts,
-  isProfessionalAvailable,
-  isWindowAllowedForDay,
-  pickBestProfessional,
   slugify,
   toDateKey,
 } from './src/utils/scheduling.ts';
 import { isSubscriptionBlocked } from './src/utils/finance.ts';
 import { DEFAULT_CRM_CONFIG, normalizePhone, resolveCrmConfig } from './src/utils/crm.ts';
 import { OWNER_PERMISSIONS, resolveFinanceConfig } from './src/utils/erpFinance.ts';
-import {
-  createOrderForAppointmentInTx,
-  registerFinanceRoutes,
-  serializeCashRegister,
-} from './src/server/financeRoutes.ts';
+import { registerFinanceRoutes } from './src/server/financeRoutes.ts';
 import { registerStudio32Routes } from './src/server/studio32Routes.ts';
+import { getDatabaseContext } from './src/database/repositories/factory.ts';
+import type { BarbershopEntity, ClientEntity } from './src/database/interfaces/repositories.ts';
+import {
+  backfillClientsForBarbershopOp,
+  bookAppointmentOp,
+  getAvailabilityOp,
+  getNextAvailableOp,
+  removeAppointmentOp,
+  updateAppointmentOp,
+} from './src/database/services/bookingOperations.ts';
+import {
+  createSubscriptionCheckoutOp,
+  processMercadoPagoWebhookOp,
+} from './src/database/services/subscriptionOperations.ts';
+import { getCurrentCashRegisterOp } from './src/database/services/erpOperations.ts';
 import { resolveStorageProvider } from './src/database/storage/storageProvider.ts';
+import { ConflictError, ValidationError } from './src/database/validators/databaseValidators.ts';
 import type { WeeklySchedule } from './src/types/index.ts';
 
 const PORT = Number(process.env['PORT'] || 3000);
 const IS_PROD = process.env['NODE_ENV'] === 'production';
-
-const PLAN_PRICES_CENTS: Record<'monthly' | 'annual', number> = {
-  monthly: 8900,
-  annual: 89000,
-};
 
 function serializeUser(u: {
   id: number;
@@ -130,11 +106,7 @@ function safeOptionalUrl(val: string | null | undefined): string | null {
   }
 }
 
-function generateBookingCode(): string {
-  return `IB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-}
-
-function serializeClient(c: typeof clients.$inferSelect) {
+function serializeClient(c: ClientEntity) {
   return {
     id: c.id,
     barbershopId: c.barbershopId,
@@ -168,125 +140,8 @@ function serializeClient(c: typeof clients.$inferSelect) {
   };
 }
 
-function normalizeNameForCompare(name: string): string {
-  return name
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ');
-}
-
-/**
- * Finds or creates a client record inside a booking transaction using normalized phone.
- * If the phone matches an existing record with a meaningfully different name, it flags
- * sharedPhoneFlag instead of silently duplicating or overwriting history.
- */
-async function findOrCreateClientInTx(
-  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
-  params: {
-    barbershopId: number;
-    name: string;
-    whatsapp: string;
-    email?: string | null;
-    preferredProfessionalId?: number | null;
-    createdAt?: Date;
-  },
-): Promise<number> {
-  const normPhone = normalizePhone(params.whatsapp);
-  const cleanName = params.name.trim().slice(0, 120) || 'Cliente';
-  const cleanEmail = params.email?.trim() || null;
-
-  if (normPhone.length >= 8) {
-    const [existing] = await tx
-      .select()
-      .from(clients)
-      .where(
-        and(eq(clients.barbershopId, params.barbershopId), eq(clients.normalizedPhone, normPhone)),
-      )
-      .orderBy(clients.id)
-      .limit(1);
-
-    if (existing) {
-      const existingNorm = normalizeNameForCompare(existing.name);
-      const incomingNorm = normalizeNameForCompare(cleanName);
-      const namesDiffer =
-        existingNorm &&
-        incomingNorm &&
-        existingNorm !== incomingNorm &&
-        !existingNorm.includes(incomingNorm) &&
-        !incomingNorm.includes(existingNorm);
-
-      const updates: Partial<typeof clients.$inferInsert> = { updatedAt: new Date() };
-      let changed = false;
-      if (!existing.email && cleanEmail) {
-        updates.email = cleanEmail;
-        changed = true;
-      }
-      if (namesDiffer && !existing.sharedPhoneFlag) {
-        updates.sharedPhoneFlag = true;
-        changed = true;
-      }
-      if (changed) {
-        await tx
-          .update(clients)
-          .set(updates)
-          .where(and(eq(clients.id, existing.id), eq(clients.barbershopId, params.barbershopId)));
-      }
-      return existing.id;
-    }
-  }
-
-  const [created] = await tx
-    .insert(clients)
-    .values({
-      barbershopId: params.barbershopId,
-      name: cleanName,
-      whatsapp: params.whatsapp.trim().slice(0, 32),
-      normalizedPhone: normPhone || cleanName.toLowerCase().slice(0, 32),
-      email: cleanEmail,
-      preferredProfessionalId: params.preferredProfessionalId ?? null,
-      appointmentRemindersConsent: true,
-      promoConsent: false,
-      photoConsent: false,
-      status: 'active',
-      tagsJson: [],
-      sharedPhoneFlag: false,
-      ...(params.createdAt ? { createdAt: params.createdAt } : {}),
-    })
-    .returning({ id: clients.id });
-
-  return created.id;
-}
-
-/**
- * Safely and idempotently links legacy appointments (client_id IS NULL) to client records.
- */
 async function backfillClientsForBarbershop(barbershopId: number): Promise<void> {
-  const unlinked = await db
-    .select()
-    .from(appointments)
-    .where(and(eq(appointments.barbershopId, barbershopId), isNull(appointments.clientId)))
-    .orderBy(appointments.date, appointments.startMinutes);
-
-  if (unlinked.length === 0) return;
-
-  await db.transaction(async (tx) => {
-    for (const appt of unlinked) {
-      const clientId = await findOrCreateClientInTx(tx, {
-        barbershopId,
-        name: appt.clientName,
-        whatsapp: appt.clientWhatsapp,
-        email: appt.clientEmail,
-        preferredProfessionalId: appt.professionalId,
-        createdAt: appt.createdAt,
-      });
-      await tx
-        .update(appointments)
-        .set({ clientId })
-        .where(and(eq(appointments.id, appt.id), eq(appointments.barbershopId, barbershopId)));
-    }
-  });
+  await backfillClientsForBarbershopOp(getDatabaseContext(), barbershopId);
 }
 
 // Lightweight in-memory rate limiter for client error diagnostic logging
@@ -321,7 +176,7 @@ async function recordAudit(params: {
   isSandbox?: boolean;
 }) {
   try {
-    await db.insert(auditLogs).values({
+    await getDatabaseContext().audit.append({
       barbershopId: params.barbershopId ?? null,
       userId: params.userId && params.userId > 0 ? params.userId : null,
       actorName: params.actorName || (params.userId && params.userId > 0 ? `Usuário #${params.userId}` : 'Sistema'),
@@ -344,19 +199,12 @@ async function recordAudit(params: {
 }
 
 async function generateUniqueSlug(baseName: string, excludeId?: number): Promise<string> {
+  const ctx = getDatabaseContext();
   const base = slugify(baseName) || `barbearia-${crypto.randomBytes(2).toString('hex')}`;
   for (let i = 0; i < 10; i++) {
     const candidate = i === 0 ? base : `${base}-${i + 1}`;
-    const [existing] = await db
-      .select({ id: barbershops.id })
-      .from(barbershops)
-      .where(
-        excludeId
-          ? and(eq(barbershops.slug, candidate), ne(barbershops.id, excludeId))
-          : eq(barbershops.slug, candidate),
-      )
-      .limit(1);
-    if (!existing) return candidate;
+    const existing = await ctx.barbershops.findBySlug(candidate);
+    if (!existing || (excludeId && existing.id === excludeId)) return candidate;
   }
   return `${base}-${crypto.randomBytes(2).toString('hex')}`;
 }
@@ -364,53 +212,55 @@ async function generateUniqueSlug(baseName: string, excludeId?: number): Promise
 async function getOrCreateOwnerBarbershop(
   user: { id: number; name: string; email: string },
   activeShopId?: number,
-) {
+): Promise<BarbershopEntity> {
+  const ctx = getDatabaseContext();
   if (activeShopId && activeShopId > 0) {
-    const [targeted] = await db
-      .select()
-      .from(barbershops)
-      .where(and(eq(barbershops.id, activeShopId), eq(barbershops.ownerId, user.id)))
-      .limit(1);
-    if (targeted) return targeted;
+    const targeted = await ctx.barbershops.findById(activeShopId);
+    if (targeted && targeted.ownerId === user.id) return targeted;
   }
 
-  const [existingProd] = await db
-    .select()
-    .from(barbershops)
-    .where(and(eq(barbershops.ownerId, user.id), eq(barbershops.isSandbox, false)))
-    .orderBy(barbershops.id)
-    .limit(1);
+  const owned = await ctx.barbershops.findByOwner(user.id);
+  owned.sort((a, b) => a.id - b.id);
+  const existingProd = owned.find((s) => !s.isSandbox);
   if (existingProd) return existingProd;
-
-  const [existingAny] = await db
-    .select()
-    .from(barbershops)
-    .where(eq(barbershops.ownerId, user.id))
-    .orderBy(barbershops.id)
-    .limit(1);
-  if (existingAny) return existingAny;
+  if (owned[0]) return owned[0];
 
   const slug = await generateUniqueSlug(user.name ? `barbearia-${user.name}` : 'minha-barbearia');
   const expires = new Date(Date.now() + 14 * 86400000);
-  const [created] = await db
-    .insert(barbershops)
-    .values({
-      ownerId: user.id,
-      name: user.name ? `Barbearia ${user.name.split(' ')[0]}` : 'Minha Barbearia',
-      slug,
-      email: user.email,
-      businessHoursJson: DEFAULT_WEEKLY_SCHEDULE,
-      plan: 'trial',
-      subscriptionStatus: 'trialing',
-      subscriptionExpiresAt: expires,
-      onboardingStep: 1,
-      onboardingCompleted: false,
-      isDemo: false,
-      isSandbox: false,
-      isPublished: false,
-    })
-    .returning();
-  return created;
+  return ctx.barbershops.create({
+    ownerId: user.id,
+    name: user.name ? `Barbearia ${user.name.split(' ')[0]}` : 'Minha Barbearia',
+    slug,
+    description: '',
+    logoUrl: null,
+    coverUrl: null,
+    galleryJson: [],
+    accentColor: '#5B45F6',
+    themeStyle: 'minimal',
+    phone: '',
+    whatsapp: '',
+    email: user.email,
+    instagram: '',
+    address: '',
+    city: '',
+    state: '',
+    businessHoursJson: DEFAULT_WEEKLY_SCHEDULE,
+    financeConfigJson: null,
+    crmConfigJson: null,
+    showProducts: true,
+    plan: 'trial',
+    subscriptionStatus: 'trialing',
+    subscriptionExpiresAt: expires,
+    onboardingStep: 1,
+    onboardingCompleted: false,
+    isDemo: false,
+    isSandbox: false,
+    sandboxParentShopId: null,
+    sandboxLastResetAt: null,
+    isPublished: false,
+    timezone: DEFAULT_TIMEZONE,
+    mpPreapprovalId: null,
+  });
 }
 
 async function loadWorkspace(
@@ -426,38 +276,28 @@ async function loadWorkspace(
   },
   activeShopId?: number,
 ) {
+  const ctx = getDatabaseContext();
   const shop = await getOrCreateOwnerBarbershop(user, activeShopId);
   await backfillClientsForBarbershop(shop.id);
 
-  const [profs, svcs, prods, appts, shopClients, payments, openRegs] = await Promise.all([
-    db
-      .select()
-      .from(professionals)
-      .where(eq(professionals.barbershopId, shop.id))
-      .orderBy(professionals.id),
-    db.select().from(services).where(eq(services.barbershopId, shop.id)).orderBy(services.id),
-    db.select().from(products).where(eq(products.barbershopId, shop.id)).orderBy(products.id),
-    db
-      .select()
-      .from(appointments)
-      .where(eq(appointments.barbershopId, shop.id))
-      .orderBy(appointments.date, appointments.startMinutes),
-    db
-      .select()
-      .from(clients)
-      .where(eq(clients.barbershopId, shop.id))
-      .orderBy(clients.name),
-    db
-      .select()
-      .from(subscriptionPayments)
-      .where(eq(subscriptionPayments.barbershopId, shop.id))
-      .orderBy(desc(subscriptionPayments.createdAt)),
-    db
-      .select()
-      .from(cashRegisters)
-      .where(and(eq(cashRegisters.barbershopId, shop.id), eq(cashRegisters.status, 'open')))
-      .limit(1),
+  const [profs, svcs, prods, apptPage, clientPage, payments, currentCash] = await Promise.all([
+    ctx.professionals.listByShop(shop.id),
+    ctx.services.listByShop(shop.id),
+    ctx.products.listByShop(shop.id),
+    ctx.appointments.listByShop(shop.id, { limit: 1000 }),
+    ctx.clients.listByShop(shop.id, { limit: 1000 }),
+    ctx.subscriptions.listPaymentsByShop(shop.id),
+    getCurrentCashRegisterOp(ctx, shop.id),
   ]);
+
+  profs.sort((a, b) => a.id - b.id);
+  svcs.sort((a, b) => a.id - b.id);
+  prods.sort((a, b) => a.id - b.id);
+  const appts = [...apptPage.items].sort((a, b) =>
+    a.date === b.date ? a.startMinutes - b.startMinutes : a.date.localeCompare(b.date),
+  );
+  const shopClients = [...clientPage.items].sort((a, b) => a.name.localeCompare(b.name));
+  payments.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
   const profMap = new Map(profs.map((p) => [p.id, p]));
   return {
@@ -502,7 +342,7 @@ async function loadWorkspace(
     mercadoPagoConfigured: Boolean(process.env['MERCADOPAGO_ACCESS_TOKEN']?.trim()),
     teamRole: 'owner' as const,
     permissions: { ...OWNER_PERMISSIONS },
-    openCashRegister: openRegs[0] ? serializeCashRegister(openRegs[0]) : null,
+    openCashRegister: currentCash.register,
     crmVersion: Date.now(),
     isSandbox: Boolean(shop.isSandbox),
     sandboxParentShopId: shop.sandboxParentShopId ?? null,
@@ -527,10 +367,6 @@ const weeklyScheduleSchema = z.object({
   '5': dayScheduleSchema,
   '6': dayScheduleSchema,
 });
-
-function dateKeyToInt(dateKey: string): number {
-  return Number(dateKey.replace(/-/g, '')) || 0;
-}
 
 export async function createApp(options?: { attachVite?: boolean; listen?: boolean }) {
   const startupCfg = assertStartupEnvironment();
@@ -603,19 +439,16 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   app.get('/api/barbershop/check-slug', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const raw = String(req.query['slug'] || '');
       const normalized = slugify(raw);
       if (normalized.length < 3) {
         res.json({ available: false, slug: normalized, reason: 'Mínimo de 3 caracteres.' });
         return;
       }
-      const shop = await getOrCreateOwnerBarbershop(req.authUser!);
-      const [existing] = await db
-        .select({ id: barbershops.id })
-        .from(barbershops)
-        .where(and(eq(barbershops.slug, normalized), ne(barbershops.id, shop.id)))
-        .limit(1);
-      res.json({ available: !existing, slug: normalized });
+      const shop = await getOrCreateOwnerBarbershop(req.authUser!, req.activeShopId);
+      const existing = await ctx.barbershops.findBySlug(normalized);
+      res.json({ available: !existing || existing.id === shop.id, slug: normalized });
     } catch (err) {
       console.error('Check slug failed:', err);
       res.status(500).json({ error: 'Erro ao validar endereço.' });
@@ -624,6 +457,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/barbershop', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, false);
       if (!shop) return;
 
@@ -665,12 +499,8 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           res.status(400).json({ error: 'O endereço personalizado precisa de ao menos 3 caracteres.' });
           return;
         }
-        const [conflict] = await db
-          .select({ id: barbershops.id })
-          .from(barbershops)
-          .where(and(eq(barbershops.slug, normalized), ne(barbershops.id, shop.id)))
-          .limit(1);
-        if (conflict) {
+        const conflict = await ctx.barbershops.findBySlug(normalized);
+        if (conflict && conflict.id !== shop.id) {
           res.status(409).json({ error: 'Este endereço já está em uso por outra barbearia.' });
           return;
         }
@@ -679,37 +509,37 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
       // Note: plan selection on onboarding NEVER grants 'active' status without Mercado Pago verification;
       // new shops remain 'trialing' for their initial trial window or 'pending' until payment webhook arrives.
-      const [updated] = await db
-        .update(barbershops)
-        .set({
-          name: d.name ?? shop.name,
-          slug: nextSlug,
-          description: d.description ?? shop.description,
-          logoUrl: d.logoUrl !== undefined ? safeOptionalUrl(d.logoUrl) : shop.logoUrl,
-          coverUrl: d.coverUrl !== undefined ? safeOptionalUrl(d.coverUrl) : shop.coverUrl,
-          galleryJson:
-            d.galleryJson !== undefined
-              ? (d.galleryJson.map((u) => safeOptionalUrl(u)).filter(Boolean) as string[])
-              : shop.galleryJson,
-          accentColor: d.accentColor ? safeHexColor(d.accentColor, shop.accentColor) : shop.accentColor,
-          themeStyle: d.themeStyle ?? shop.themeStyle,
-          phone: d.phone ?? shop.phone,
-          whatsapp: d.whatsapp ?? shop.whatsapp,
-          email: d.email ?? shop.email,
-          instagram: d.instagram ?? shop.instagram,
-          address: d.address ?? shop.address,
-          city: d.city ?? shop.city,
-          state: d.state ?? shop.state,
-          businessHoursJson: (d.businessHoursJson as WeeklySchedule | undefined) ?? shop.businessHoursJson,
-          showProducts: d.showProducts ?? shop.showProducts,
-          onboardingStep: d.onboardingStep ?? shop.onboardingStep,
-          onboardingCompleted: d.onboardingCompleted ?? shop.onboardingCompleted,
-          isPublished: d.isPublished ?? shop.isPublished,
-          plan: d.plan ?? shop.plan,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(barbershops.id, shop.id), eq(barbershops.ownerId, req.authUser!.id)))
-        .returning();
+      const updated = await ctx.barbershops.update(shop.id, {
+        name: d.name ?? shop.name,
+        slug: nextSlug,
+        description: d.description ?? shop.description,
+        logoUrl: d.logoUrl !== undefined ? safeOptionalUrl(d.logoUrl) : shop.logoUrl,
+        coverUrl: d.coverUrl !== undefined ? safeOptionalUrl(d.coverUrl) : shop.coverUrl,
+        galleryJson:
+          d.galleryJson !== undefined
+            ? (d.galleryJson.map((u) => safeOptionalUrl(u)).filter(Boolean) as string[])
+            : shop.galleryJson,
+        accentColor: d.accentColor ? safeHexColor(d.accentColor, shop.accentColor) : shop.accentColor,
+        themeStyle: d.themeStyle ?? shop.themeStyle,
+        phone: d.phone ?? shop.phone,
+        whatsapp: d.whatsapp ?? shop.whatsapp,
+        email: d.email ?? shop.email,
+        instagram: d.instagram ?? shop.instagram,
+        address: d.address ?? shop.address,
+        city: d.city ?? shop.city,
+        state: d.state ?? shop.state,
+        businessHoursJson: (d.businessHoursJson as WeeklySchedule | undefined) ?? shop.businessHoursJson,
+        showProducts: d.showProducts ?? shop.showProducts,
+        onboardingStep: d.onboardingStep ?? shop.onboardingStep,
+        onboardingCompleted: d.onboardingCompleted ?? shop.onboardingCompleted,
+        isPublished: d.isPublished ?? shop.isPublished,
+        plan: d.plan ?? shop.plan,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Barbearia não encontrada.' });
+        return;
+      }
 
       await recordAudit({
         barbershopId: shop.id,
@@ -717,14 +547,21 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         action: 'barbershop_updated',
         entityType: 'barbershop',
         entityId: shop.id,
+        isSandbox: shop.isSandbox,
       });
 
       res.json({
         ...updated,
+        sandboxLastResetAt: updated.sandboxLastResetAt ? updated.sandboxLastResetAt.toISOString() : null,
         subscriptionExpiresAt: updated.subscriptionExpiresAt.toISOString(),
         createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
       });
     } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
       console.error('Update barbershop failed:', err);
       res.status(500).json({ error: 'Não foi possível salvar as configurações.' });
     }
@@ -735,6 +572,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   app.post('/api/professionals', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const schema = z.object({
@@ -756,23 +594,20 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         return;
       }
       const d = parsed.data;
-      const [created] = await db
-        .insert(professionals)
-        .values({
-          barbershopId: shop.id,
-          name: d.name,
-          displayName: d.displayName?.trim() || null,
-          specialty: d.specialty,
-          bio: d.bio,
-          phone: d.phone,
-          photoUrl: safeOptionalUrl(d.photoUrl),
-          commissionRate: d.commissionRate,
-          cardFeeRate: d.cardFeeRate,
-          deductCardFee: d.deductCardFee,
-          workHoursJson: (d.workHoursJson as WeeklySchedule | undefined) ?? shop.businessHoursJson,
-          isActive: d.isActive,
-        })
-        .returning();
+      const created = await ctx.professionals.create({
+        barbershopId: shop.id,
+        name: d.name,
+        displayName: d.displayName?.trim() || null,
+        specialty: d.specialty,
+        bio: d.bio,
+        phone: d.phone,
+        photoUrl: safeOptionalUrl(d.photoUrl),
+        commissionRate: d.commissionRate,
+        cardFeeRate: d.cardFeeRate,
+        deductCardFee: d.deductCardFee,
+        workHoursJson: (d.workHoursJson as WeeklySchedule | undefined) ?? shop.businessHoursJson,
+        isActive: d.isActive,
+      });
       res.status(201).json({ ...created, createdAt: created.createdAt.toISOString() });
     } catch (err) {
       console.error('Create professional failed:', err);
@@ -782,6 +617,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/professionals/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -807,33 +643,29 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Dados inválidos.' });
         return;
       }
-      const [existing] = await db
-        .select()
-        .from(professionals)
-        .where(and(eq(professionals.id, id), eq(professionals.barbershopId, shop.id)))
-        .limit(1);
+      const existing = await ctx.professionals.findById(shop.id, id);
       if (!existing) {
         res.status(404).json({ error: 'Profissional não encontrado.' });
         return;
       }
       const d = parsed.data;
-      const [updated] = await db
-        .update(professionals)
-        .set({
-          name: d.name ?? existing.name,
-          displayName: d.displayName !== undefined ? (d.displayName?.trim() || null) : existing.displayName,
-          specialty: d.specialty ?? existing.specialty,
-          bio: d.bio ?? existing.bio,
-          phone: d.phone ?? existing.phone,
-          photoUrl: d.photoUrl !== undefined ? safeOptionalUrl(d.photoUrl) : existing.photoUrl,
-          commissionRate: d.commissionRate ?? existing.commissionRate,
-          cardFeeRate: d.cardFeeRate ?? existing.cardFeeRate,
-          deductCardFee: d.deductCardFee ?? existing.deductCardFee,
-          workHoursJson: (d.workHoursJson as WeeklySchedule | undefined) ?? existing.workHoursJson,
-          isActive: d.isActive ?? existing.isActive,
-        })
-        .where(and(eq(professionals.id, id), eq(professionals.barbershopId, shop.id)))
-        .returning();
+      const updated = await ctx.professionals.update(shop.id, id, {
+        name: d.name ?? existing.name,
+        displayName: d.displayName !== undefined ? (d.displayName?.trim() || null) : existing.displayName,
+        specialty: d.specialty ?? existing.specialty,
+        bio: d.bio ?? existing.bio,
+        phone: d.phone ?? existing.phone,
+        photoUrl: d.photoUrl !== undefined ? safeOptionalUrl(d.photoUrl) : existing.photoUrl,
+        commissionRate: d.commissionRate ?? existing.commissionRate,
+        cardFeeRate: d.cardFeeRate ?? existing.cardFeeRate,
+        deductCardFee: d.deductCardFee ?? existing.deductCardFee,
+        workHoursJson: (d.workHoursJson as WeeklySchedule | undefined) ?? existing.workHoursJson,
+        isActive: d.isActive ?? existing.isActive,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Profissional não encontrado.' });
+        return;
+      }
       res.json({ ...updated, createdAt: updated.createdAt.toISOString() });
     } catch (err) {
       console.error('Update professional failed:', err);
@@ -843,6 +675,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.delete('/api/professionals/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -850,9 +683,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'ID inválido.' });
         return;
       }
-      await db
-        .delete(professionals)
-        .where(and(eq(professionals.id, id), eq(professionals.barbershopId, shop.id)));
+      await ctx.professionals.remove(shop.id, id);
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete professional failed:', err);
@@ -865,6 +696,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   app.post('/api/services', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const schema = z.object({
@@ -881,10 +713,16 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
         return;
       }
-      const [created] = await db
-        .insert(services)
-        .values({ ...parsed.data, barbershopId: shop.id })
-        .returning();
+      const created = await ctx.services.create({
+        name: parsed.data.name,
+        description: parsed.data.description,
+        category: parsed.data.category,
+        priceCents: parsed.data.priceCents,
+        durationMinutes: parsed.data.durationMinutes,
+        defaultCommissionRate: parsed.data.defaultCommissionRate ?? null,
+        isActive: parsed.data.isActive,
+        barbershopId: shop.id,
+      });
       res.status(201).json({ ...created, createdAt: created.createdAt.toISOString() });
     } catch (err) {
       console.error('Create service failed:', err);
@@ -894,6 +732,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/services/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -911,33 +750,29 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Dados inválidos.' });
         return;
       }
-      const [existing] = await db
-        .select()
-        .from(services)
-        .where(and(eq(services.id, id), eq(services.barbershopId, shop.id)))
-        .limit(1);
+      const existing = await ctx.services.findById(shop.id, id);
       if (!existing) {
         res.status(404).json({ error: 'Serviço não encontrado.' });
         return;
       }
       const d = parsed.data;
       // Historical appointment snapshots remain untouched!
-      const [updated] = await db
-        .update(services)
-        .set({
-          name: d.name ?? existing.name,
-          description: d.description ?? existing.description,
-          category: d.category ?? existing.category,
-          priceCents: d.priceCents ?? existing.priceCents,
-          durationMinutes: d.durationMinutes ?? existing.durationMinutes,
-          defaultCommissionRate:
-            d.defaultCommissionRate !== undefined
-              ? d.defaultCommissionRate
-              : existing.defaultCommissionRate,
-          isActive: d.isActive ?? existing.isActive,
-        })
-        .where(and(eq(services.id, id), eq(services.barbershopId, shop.id)))
-        .returning();
+      const updated = await ctx.services.update(shop.id, id, {
+        name: d.name ?? existing.name,
+        description: d.description ?? existing.description,
+        category: d.category ?? existing.category,
+        priceCents: d.priceCents ?? existing.priceCents,
+        durationMinutes: d.durationMinutes ?? existing.durationMinutes,
+        defaultCommissionRate:
+          d.defaultCommissionRate !== undefined
+            ? d.defaultCommissionRate
+            : existing.defaultCommissionRate,
+        isActive: d.isActive ?? existing.isActive,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Serviço não encontrado.' });
+        return;
+      }
       res.json({ ...updated, createdAt: updated.createdAt.toISOString() });
     } catch (err) {
       console.error('Update service failed:', err);
@@ -947,6 +782,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.delete('/api/services/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -954,11 +790,8 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'ID inválido.' });
         return;
       }
-      const [used] = await db
-        .select({ id: appointments.id })
-        .from(appointments)
-        .where(and(eq(appointments.serviceId, id), eq(appointments.barbershopId, shop.id)))
-        .limit(1);
+      const apptPage = await ctx.appointments.listByShop(shop.id, { limit: 1000 });
+      const used = apptPage.items.find((a) => a.serviceId === id);
       if (used) {
         res.status(409).json({
           error:
@@ -966,9 +799,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         });
         return;
       }
-      await db
-        .delete(services)
-        .where(and(eq(services.id, id), eq(services.barbershopId, shop.id)));
+      await ctx.services.remove(shop.id, id);
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete service failed:', err);
@@ -981,6 +812,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   app.post('/api/products', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const schema = z.object({
@@ -1002,25 +834,34 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         return;
       }
       const d = parsed.data;
-      const [created] = await db
-        .insert(products)
-        .values({
-          ...d,
-          photoUrl: safeOptionalUrl(d.photoUrl),
-          barbershopId: shop.id,
-        })
-        .returning();
-      if (d.stockQuantity > 0) {
-        await db.insert(stockMovements).values({
+      const initialQty = d.stockQuantity;
+      const created = await ctx.products.create({
+        barbershopId: shop.id,
+        name: d.name,
+        category: d.category,
+        description: d.description,
+        photoUrl: safeOptionalUrl(d.photoUrl),
+        barcode: d.barcode?.trim() || null,
+        costCents: d.costCents,
+        priceCents: d.priceCents,
+        stockQuantity: 0,
+        minStock: d.minStock,
+        isActive: d.isActive,
+        showOnPublic: d.showOnPublic,
+      });
+      let finalProduct = created;
+      if (initialQty > 0) {
+        const adj = await ctx.inventory.adjustStockAtomic({
           barbershopId: shop.id,
           productId: created.id,
           type: 'in',
-          quantity: d.stockQuantity,
+          quantity: initialQty,
           reason: 'Estoque inicial',
           createdBy: req.authUser!.id,
         });
+        finalProduct = adj.product;
       }
-      res.status(201).json({ ...created, createdAt: created.createdAt.toISOString() });
+      res.status(201).json({ ...finalProduct, createdAt: finalProduct.createdAt.toISOString() });
     } catch (err) {
       console.error('Create product failed:', err);
       res.status(500).json({ error: 'Erro ao cadastrar produto.' });
@@ -1029,6 +870,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/products/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -1049,32 +891,28 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Dados inválidos.' });
         return;
       }
-      const [existing] = await db
-        .select()
-        .from(products)
-        .where(and(eq(products.id, id), eq(products.barbershopId, shop.id)))
-        .limit(1);
+      const existing = await ctx.products.findById(shop.id, id);
       if (!existing) {
         res.status(404).json({ error: 'Produto não encontrado.' });
         return;
       }
       const d = parsed.data;
-      const [updated] = await db
-        .update(products)
-        .set({
-          name: d.name ?? existing.name,
-          category: d.category ?? existing.category,
-          description: d.description ?? existing.description,
-          photoUrl: d.photoUrl !== undefined ? safeOptionalUrl(d.photoUrl) : existing.photoUrl,
-          barcode: d.barcode !== undefined ? (d.barcode?.trim() || null) : existing.barcode,
-          costCents: d.costCents ?? existing.costCents,
-          priceCents: d.priceCents ?? existing.priceCents,
-          minStock: d.minStock ?? existing.minStock,
-          isActive: d.isActive ?? existing.isActive,
-          showOnPublic: d.showOnPublic ?? existing.showOnPublic,
-        })
-        .where(and(eq(products.id, id), eq(products.barbershopId, shop.id)))
-        .returning();
+      const updated = await ctx.products.update(shop.id, id, {
+        name: d.name ?? existing.name,
+        category: d.category ?? existing.category,
+        description: d.description ?? existing.description,
+        photoUrl: d.photoUrl !== undefined ? safeOptionalUrl(d.photoUrl) : existing.photoUrl,
+        barcode: d.barcode !== undefined ? (d.barcode?.trim() || null) : existing.barcode,
+        costCents: d.costCents ?? existing.costCents,
+        priceCents: d.priceCents ?? existing.priceCents,
+        minStock: d.minStock ?? existing.minStock,
+        isActive: d.isActive ?? existing.isActive,
+        showOnPublic: d.showOnPublic ?? existing.showOnPublic,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Produto não encontrado.' });
+        return;
+      }
       res.json({ ...updated, createdAt: updated.createdAt.toISOString() });
     } catch (err) {
       console.error('Update product failed:', err);
@@ -1084,6 +922,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.post('/api/products/:id/stock', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -1098,40 +937,26 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         return;
       }
       const { type, quantity, reason } = parsed.data;
-      const updated = await db.transaction(async (tx) => {
-        const [prod] = await tx
-          .select()
-          .from(products)
-          .where(and(eq(products.id, id), eq(products.barbershopId, shop.id)))
-          .limit(1);
-        if (!prod) return null;
-        let nextQty = prod.stockQuantity;
-        if (type === 'in') nextQty += quantity;
-        else if (type === 'out') nextQty = Math.max(0, prod.stockQuantity - quantity);
-        else nextQty = quantity;
-
-        const [row] = await tx
-          .update(products)
-          .set({ stockQuantity: nextQty })
-          .where(eq(products.id, prod.id))
-          .returning();
-
-        await tx.insert(stockMovements).values({
-          barbershopId: shop.id,
-          productId: prod.id,
-          type,
-          quantity,
-          reason: reason || (type === 'in' ? 'Entrada manual' : type === 'out' ? 'Saída manual' : 'Ajuste de inventário'),
-          createdBy: req.authUser!.id,
-        });
-        return row;
-      });
-      if (!updated) {
+      const existing = await ctx.products.findById(shop.id, id);
+      if (!existing) {
         res.status(404).json({ error: 'Produto não encontrado.' });
         return;
       }
-      res.json({ ...updated, createdAt: updated.createdAt.toISOString() });
+      const safeQty = type === 'out' ? Math.min(quantity, existing.stockQuantity) : quantity;
+      const result = await ctx.inventory.adjustStockAtomic({
+        barbershopId: shop.id,
+        productId: id,
+        type,
+        quantity: safeQty,
+        reason: reason || (type === 'in' ? 'Entrada manual' : type === 'out' ? 'Saída manual' : 'Ajuste de inventário'),
+        createdBy: req.authUser!.id,
+      });
+      res.json({ ...result.product, createdAt: result.product.createdAt.toISOString() });
     } catch (err) {
+      if (err instanceof ConflictError || err instanceof ValidationError) {
+        res.status(err instanceof ConflictError ? 409 : 400).json({ error: err.message });
+        return;
+      }
       console.error('Stock adjustment failed:', err);
       res.status(500).json({ error: 'Erro ao atualizar estoque.' });
     }
@@ -1139,6 +964,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/products/:id/movements', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, false);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -1146,12 +972,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'ID inválido.' });
         return;
       }
-      const rows = await db
-        .select()
-        .from(stockMovements)
-        .where(and(eq(stockMovements.productId, id), eq(stockMovements.barbershopId, shop.id)))
-        .orderBy(desc(stockMovements.createdAt))
-        .limit(20);
+      const rows = await ctx.inventory.listMovements(shop.id, id, 20);
       res.json(rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() })));
     } catch (err) {
       console.error('Load stock movements failed:', err);
@@ -1161,6 +982,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.delete('/api/products/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -1168,9 +990,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'ID inválido.' });
         return;
       }
-      await db
-        .delete(products)
-        .where(and(eq(products.id, id), eq(products.barbershopId, shop.id)));
+      await ctx.products.remove(shop.id, id);
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete product failed:', err);
@@ -1179,179 +999,11 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   });
 
   // -------------------------------------------------------------------------
-  // ATOMIC BOOKING HELPER (shared by Admin & Public routes)
-  // -------------------------------------------------------------------------
-  async function bookAppointmentAtomically(params: {
-    shop: typeof barbershops.$inferSelect;
-    serviceId: number;
-    professionalId: number | null;
-    date: string;
-    startMinutes: number;
-    clientName: string;
-    clientWhatsapp: string;
-    clientEmail?: string | null;
-    notes?: string;
-    paymentMethod?: 'pix' | 'credit' | 'debit' | 'cash';
-    source: 'public' | 'admin';
-    status: 'pending' | 'confirmed';
-    allowPast?: boolean;
-  }) {
-    const {
-      shop,
-      serviceId,
-      professionalId,
-      date,
-      startMinutes,
-      clientName,
-      clientWhatsapp,
-      clientEmail,
-      notes = '',
-      paymentMethod = 'pix',
-      source,
-      status,
-      allowPast = false,
-    } = params;
-
-    return await db.transaction(async (tx) => {
-      // Serialize concurrent bookings for this tenant & date
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(${shop.id}, ${dateKeyToInt(date)})`,
-      );
-
-      const [svc] = await tx
-        .select()
-        .from(services)
-        .where(and(eq(services.id, serviceId), eq(services.barbershopId, shop.id), eq(services.isActive, true)))
-        .limit(1);
-      if (!svc) {
-        return { error: 'Serviço indisponível ou não encontrado.', status: 404 as const };
-      }
-
-      const endMinutes = startMinutes + svc.durationMinutes;
-      const zonedNow = getZonedDateParts(new Date(), DEFAULT_TIMEZONE);
-      const todayKey = zonedNow.dateKey;
-      if (!allowPast) {
-        const nowMins = zonedNow.minutes;
-        if (date < todayKey || (date === todayKey && startMinutes <= nowMins)) {
-          return { error: 'Não é possível agendar em um horário que já passou.', status: 400 as const };
-        }
-      }
-
-      const dayKey = getDayKey(date);
-      if (!isWindowAllowedForDay(startMinutes, endMinutes, shop.businessHoursJson[dayKey])) {
-        return { error: 'Horário fora do funcionamento ou em intervalo do estabelecimento.', status: 409 as const };
-      }
-
-      const shopProfs = await tx
-        .select()
-        .from(professionals)
-        .where(and(eq(professionals.barbershopId, shop.id), eq(professionals.isActive, true)));
-
-      const dayAppts = await tx
-        .select()
-        .from(appointments)
-        .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.date, date)));
-
-      let chosenProf = null as (typeof shopProfs)[number] | null;
-      if (professionalId !== null) {
-        const target = shopProfs.find((p) => p.id === professionalId);
-        if (!target) {
-          return { error: 'Profissional indisponível.', status: 404 as const };
-        }
-        const ok = isProfessionalAvailable(
-          target,
-          date,
-          startMinutes,
-          endMinutes,
-          shop.businessHoursJson,
-          dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        );
-        if (!ok) {
-          return {
-            error: 'Este horário acabou de ser ocupado. Escolha outro horário disponível.',
-            status: 409 as const,
-          };
-        }
-        chosenProf = target;
-      } else {
-        const availableIds = shopProfs
-          .filter((p) =>
-            isProfessionalAvailable(
-              p,
-              date,
-              startMinutes,
-              endMinutes,
-              shop.businessHoursJson,
-              dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-            ),
-          )
-          .map((p) => p.id);
-        const pickedId = pickBestProfessional(
-          availableIds,
-          date,
-          dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        );
-        chosenProf = shopProfs.find((p) => p.id === pickedId) ?? null;
-        if (!chosenProf) {
-          return {
-            error: 'Nenhum profissional disponível neste horário. Tente outro horário.',
-            status: 409 as const,
-          };
-        }
-      }
-
-      const linkedClientId = await findOrCreateClientInTx(tx, {
-        barbershopId: shop.id,
-        name: clientName,
-        whatsapp: clientWhatsapp,
-        email: clientEmail || null,
-        preferredProfessionalId: chosenProf.id,
-      });
-
-      const [created] = await tx
-        .insert(appointments)
-        .values({
-          code: generateBookingCode(),
-          barbershopId: shop.id,
-          professionalId: chosenProf.id,
-          serviceId: svc.id,
-          clientId: linkedClientId,
-          serviceNameSnapshot: svc.name,
-          priceCentsSnapshot: svc.priceCents,
-          durationMinutesSnapshot: svc.durationMinutes,
-          commissionRateSnapshot: chosenProf.commissionRate,
-          cardFeeRateSnapshot: chosenProf.cardFeeRate,
-          deductCardFeeSnapshot: chosenProf.deductCardFee,
-          paymentMethod,
-          clientName,
-          clientWhatsapp,
-          clientEmail: clientEmail || null,
-          notes,
-          date,
-          startMinutes,
-          endMinutes,
-          status,
-          source,
-        })
-        .returning();
-
-      return {
-        appointment: {
-          ...created,
-          createdAt: created.createdAt.toISOString(),
-          professionalName: chosenProf.name,
-          professionalPhoto: chosenProf.photoUrl,
-        },
-        status: 201 as const,
-      };
-    });
-  }
-
-  // -------------------------------------------------------------------------
   // APPOINTMENTS (ADMIN)
   // -------------------------------------------------------------------------
   app.get('/api/appointments/availability', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, false);
       if (!shop) return;
       const date = String(req.query['date'] || '');
@@ -1364,36 +1016,17 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Parâmetros de disponibilidade inválidos.' });
         return;
       }
-      const [svc] = await db
-        .select()
-        .from(services)
-        .where(and(eq(services.id, serviceId), eq(services.barbershopId, shop.id)))
-        .limit(1);
-      if (!svc) {
+      const { slots, foundService } = await getAvailabilityOp(ctx, {
+        shop,
+        date,
+        serviceId,
+        professionalId,
+        ignoreAppointmentId: ignoreId,
+      });
+      if (!foundService) {
         res.json({ slots: [] });
         return;
       }
-      const [profs, dayAppts] = await Promise.all([
-        db
-          .select()
-          .from(professionals)
-          .where(and(eq(professionals.barbershopId, shop.id), eq(professionals.isActive, true))),
-        db
-          .select()
-          .from(appointments)
-          .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.date, date))),
-      ]);
-      const slots = computeAvailableSlots({
-        date,
-        durationMinutes: svc.durationMinutes,
-        businessHours: shop.businessHoursJson,
-        professionals: profs,
-        existingAppointments: dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        preferredProfessionalId: professionalId,
-        ignoreAppointmentId: ignoreId,
-        timeZone: DEFAULT_TIMEZONE,
-        stepMinutes: 15,
-      });
       res.json({ slots, timeZone: DEFAULT_TIMEZONE, todayKey: getTodayKeyInZone(DEFAULT_TIMEZONE) });
     } catch (err) {
       console.error('Availability failed:', err);
@@ -1403,6 +1036,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.post('/api/appointments', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const schema = z.object({
@@ -1423,7 +1057,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         return;
       }
       const d = parsed.data;
-      const result = await bookAppointmentAtomically({
+      const result = await bookAppointmentOp(ctx, {
         shop,
         serviceId: d.serviceId,
         professionalId: d.professionalId,
@@ -1437,6 +1071,8 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         source: 'admin',
         status: d.status,
         allowPast: false,
+        actorUserId: req.authUser?.id ?? null,
+        actorName: req.authUser?.name ?? 'Admin',
       });
       if ('error' in result) {
         res.status(result.status).json({ error: result.error });
@@ -1451,6 +1087,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/appointments/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -1482,144 +1119,25 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         return;
       }
       const d = parsed.data;
-      const todayKey = getTodayKeyInZone(DEFAULT_TIMEZONE);
-      const nowParts = getZonedDateParts(new Date(), DEFAULT_TIMEZONE);
-      const finConfig = resolveFinanceConfig(shop.financeConfigJson);
-
-      const result = await db.transaction(async (tx) => {
-        const [existing] = await tx
-          .select()
-          .from(appointments)
-          .where(and(eq(appointments.id, id), eq(appointments.barbershopId, shop.id)))
-          .limit(1);
-        if (!existing) return { error: 'Agendamento não encontrado.', status: 404 as const };
-
-        const targetDate = d.date ?? existing.date;
-        const targetStart = d.startMinutes ?? existing.startMinutes;
-        const targetEnd = targetStart + existing.durationMinutesSnapshot;
-        const targetProfId = d.professionalId ?? existing.professionalId;
-        const isRescheduling =
-          targetDate !== existing.date ||
-          targetStart !== existing.startMinutes ||
-          targetProfId !== existing.professionalId;
-
-        // DEF-001: Block conventional completion of future appointments
-        let isAnticipated = false;
-        if (d.status === 'completed' && targetDate > todayKey) {
-          const reason = d.anticipationReason?.trim() ?? '';
-          if (!d.anticipate || reason.length < 5) {
-            return {
-              error:
-                'Não é permitido concluir atendimentos de datas futuras pelo fluxo convencional. Use a opção de antecipação autorizada com justificativa obrigatória.',
-              code: 'FUTURE_COMPLETION_BLOCKED' as const,
-              status: 409 as const,
-            };
-          }
-          isAnticipated = true;
-        }
-
-        if (isRescheduling) {
-          await tx.execute(
-            sql`SELECT pg_advisory_xact_lock(${shop.id}, ${dateKeyToInt(targetDate)})`,
-          );
-          const [prof] = await tx
-            .select()
-            .from(professionals)
-            .where(and(eq(professionals.id, targetProfId), eq(professionals.barbershopId, shop.id)))
-            .limit(1);
-          if (!prof || !prof.isActive) {
-            return { error: 'Profissional indisponível.', status: 404 as const };
-          }
-          const dayAppts = await tx
-            .select()
-            .from(appointments)
-            .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.date, targetDate)));
-          const ok = isProfessionalAvailable(
-            prof,
-            targetDate,
-            targetStart,
-            targetEnd,
-            shop.businessHoursJson,
-            dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-            existing.id,
-          );
-          if (!ok) {
-            return { error: 'O novo horário selecionado já está ocupado ou fora do expediente.', status: 409 as const };
-          }
-        }
-
-        const nextStatus = d.status ?? existing.status;
-        const [updated] = await tx
-          .update(appointments)
-          .set({
-            status: nextStatus,
-            paymentMethod: d.paymentMethod ?? existing.paymentMethod,
-            notes: d.notes ?? existing.notes,
-            date: targetDate,
-            startMinutes: targetStart,
-            endMinutes: targetEnd,
-            professionalId: targetProfId,
-            originalDate: isAnticipated ? existing.originalDate || existing.date : existing.originalDate,
-            originalStartMinutes: isAnticipated
-              ? existing.originalStartMinutes ?? existing.startMinutes
-              : existing.originalStartMinutes,
-            effectiveDate: isAnticipated
-              ? todayKey
-              : nextStatus === 'completed'
-                ? existing.effectiveDate || targetDate
-                : existing.effectiveDate,
-            effectiveStartMinutes: isAnticipated
-              ? nowParts.minutes
-              : nextStatus === 'completed'
-                ? existing.effectiveStartMinutes ?? targetStart
-                : existing.effectiveStartMinutes,
-            effectiveCompletedAt:
-              nextStatus === 'completed'
-                ? existing.effectiveCompletedAt || new Date()
-                : existing.effectiveCompletedAt,
-            anticipatedByUserId: isAnticipated ? req.authUser?.id ?? null : existing.anticipatedByUserId,
-            anticipationReason: isAnticipated ? d.anticipationReason!.trim() : existing.anticipationReason,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(appointments.id, id), eq(appointments.barbershopId, shop.id)))
-          .returning();
-
-        // Auto-open tab order when transitioning to in_progress or awaiting_payment
-        if (
-          finConfig.autoOpenTabOnStart &&
-          (nextStatus === 'in_progress' || nextStatus === 'awaiting_payment') &&
-          existing.status !== nextStatus
-        ) {
-          await createOrderForAppointmentInTx(tx, shop, updated, req.authUser?.id ?? null);
-        }
-
-        const [prof] = await tx
-          .select({ name: professionals.name, displayName: professionals.displayName, photoUrl: professionals.photoUrl })
-          .from(professionals)
-          .where(eq(professionals.id, updated.professionalId))
-          .limit(1);
-
-        return {
-          appointment: {
-            ...updated,
-            effectiveCompletedAt: updated.effectiveCompletedAt
-              ? updated.effectiveCompletedAt.toISOString()
-              : null,
-            createdAt: updated.createdAt.toISOString(),
-            professionalName: prof?.name ?? 'Profissional',
-            professionalDisplayName: prof?.displayName?.trim() || prof?.name || 'Profissional',
-            professionalPhoto: prof?.photoUrl ?? null,
-          },
-          isAnticipated,
-          status: 200 as const,
-        };
+      const result = await updateAppointmentOp(ctx, {
+        shop,
+        appointmentId: id,
+        actorUserId: req.authUser?.id ?? null,
+        patch: {
+          status: d.status,
+          paymentMethod: d.paymentMethod,
+          notes: d.notes,
+          date: d.date,
+          startMinutes: d.startMinutes,
+          professionalId: d.professionalId,
+          anticipate: d.anticipate,
+          anticipationReason: d.anticipationReason,
+        },
       });
-
       if ('error' in result) {
         res.status(result.status).json({ error: result.error, ...('code' in result ? { code: result.code } : {}) });
         return;
       }
-
       if (result.isAnticipated) {
         await recordAudit({
           barbershopId: shop.id,
@@ -1632,9 +1150,9 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
             effectiveDate: result.appointment.effectiveDate,
             reason: result.appointment.anticipationReason,
           },
+          isSandbox: shop.isSandbox,
         });
       }
-
       res.json(result.appointment);
     } catch (err) {
       console.error('Update appointment failed:', err);
@@ -1644,6 +1162,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.delete('/api/appointments/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const id = Number(req.params['id']);
@@ -1651,9 +1170,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'ID inválido.' });
         return;
       }
-      await db
-        .delete(appointments)
-        .where(and(eq(appointments.id, id), eq(appointments.barbershopId, shop.id)));
+      await removeAppointmentOp(ctx, shop.id, id);
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete appointment failed:', err);
@@ -1685,7 +1202,9 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
       const safeRoute = parsed.data.route.replace(/[^\w/\-.:?=&%]/g, '').slice(0, 200);
       const safeMessage = redactStringSecrets(parsed.data.message).slice(0, 500);
       const safeStack = redactStringSecrets(parsed.data.stack).slice(0, 2000);
-      await db.insert(clientErrorLogs).values({
+      await getDatabaseContext().telemetry.recordClientError({
+        barbershopId: null,
+        userId: null,
         severity: parsed.data.severity,
         correlationId: req.correlationId || '',
         route: safeRoute,
@@ -1712,14 +1231,12 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   app.get('/api/clients', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, false);
       if (!shop) return;
       await backfillClientsForBarbershop(shop.id);
-      const list = await db
-        .select()
-        .from(clients)
-        .where(eq(clients.barbershopId, shop.id))
-        .orderBy(clients.name);
+      const page = await ctx.clients.listByShop(shop.id, { limit: 1000 });
+      const list = [...page.items].sort((a, b) => a.name.localeCompare(b.name));
       res.json({ clients: list.map(serializeClient) });
     } catch (err) {
       console.error('List clients failed:', err);
@@ -1729,6 +1246,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.post('/api/clients', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const schema = z.object({
@@ -1759,52 +1277,40 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
       }
 
       if (d.preferredProfessionalId) {
-        const [prof] = await db
-          .select({ id: professionals.id })
-          .from(professionals)
-          .where(
-            and(eq(professionals.id, d.preferredProfessionalId), eq(professionals.barbershopId, shop.id)),
-          )
-          .limit(1);
+        const prof = await ctx.professionals.findById(shop.id, d.preferredProfessionalId);
         if (!prof) {
           res.status(400).json({ error: 'Profissional preferido não pertence a esta barbearia.' });
           return;
         }
       }
 
-      const [existingSamePhone] = await db
-        .select({ id: clients.id, name: clients.name })
-        .from(clients)
-        .where(and(eq(clients.barbershopId, shop.id), eq(clients.normalizedPhone, normPhone)))
-        .limit(1);
-
+      const existingSamePhone = await ctx.clients.findByNormalizedPhone(shop.id, normPhone);
       const nowTs = new Date();
-      const [created] = await db
-        .insert(clients)
-        .values({
-          barbershopId: shop.id,
-          name: d.name,
-          whatsapp: d.whatsapp,
-          normalizedPhone: normPhone,
-          email: d.email || null,
-          birthDate: d.birthDate || null,
-          notes: d.notes,
-          preferences: d.preferences,
-          preferredProfessionalId: d.preferredProfessionalId ?? null,
-          appointmentRemindersConsent: d.appointmentRemindersConsent,
-          promoConsent: d.promoConsent,
-          promoConsentAt: d.promoConsent ? nowTs : null,
-          promoConsentSource: d.promoConsent ? d.consentSource : null,
-          promoConsentBy: d.promoConsent ? (req.authUser?.id ?? null) : null,
-          photoConsent: d.photoConsent,
-          photoConsentAt: d.photoConsent ? nowTs : null,
-          photoConsentSource: d.photoConsent ? d.consentSource : null,
-          photoConsentBy: d.photoConsent ? (req.authUser?.id ?? null) : null,
-          status: d.status,
-          tagsJson: d.tagsJson,
-          sharedPhoneFlag: Boolean(existingSamePhone),
-        })
-        .returning();
+      const created = await ctx.clients.create({
+        barbershopId: shop.id,
+        name: d.name,
+        whatsapp: d.whatsapp,
+        normalizedPhone: normPhone,
+        email: d.email || null,
+        birthDate: d.birthDate || null,
+        photoUrl: null,
+        notes: d.notes,
+        preferences: d.preferences,
+        preferredProfessionalId: d.preferredProfessionalId ?? null,
+        appointmentRemindersConsent: d.appointmentRemindersConsent,
+        promoConsent: d.promoConsent,
+        promoConsentAt: d.promoConsent ? nowTs : null,
+        promoConsentSource: d.promoConsent ? d.consentSource : null,
+        promoConsentBy: d.promoConsent ? (req.authUser?.id ?? null) : null,
+        photoConsent: d.photoConsent,
+        photoConsentAt: d.photoConsent ? nowTs : null,
+        photoConsentSource: d.photoConsent ? d.consentSource : null,
+        photoConsentBy: d.photoConsent ? (req.authUser?.id ?? null) : null,
+        creditBalanceCents: 0,
+        status: d.status,
+        tagsJson: d.tagsJson,
+        sharedPhoneFlag: Boolean(existingSamePhone),
+      });
 
       await recordAudit({
         barbershopId: shop.id,
@@ -1813,10 +1319,15 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         entityType: 'client',
         entityId: created.id,
         details: { name: created.name, sharedPhoneFlag: created.sharedPhoneFlag },
+        isSandbox: shop.isSandbox,
       });
 
       res.status(201).json(serializeClient(created));
     } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
       console.error('Create client failed:', err);
       res.status(500).json({ error: 'Erro ao cadastrar cliente.' });
     }
@@ -1824,6 +1335,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/clients/config', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const schema = z.object({
@@ -1856,10 +1368,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           ...(parsed.data.templates || {}),
         },
       });
-      await db
-        .update(barbershops)
-        .set({ crmConfigJson: next, updatedAt: new Date() })
-        .where(eq(barbershops.id, shop.id));
+      await ctx.barbershops.update(shop.id, { crmConfigJson: next });
 
       await recordAudit({
         barbershopId: shop.id,
@@ -1867,6 +1376,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         action: 'crm.config_updated',
         entityType: 'barbershop',
         entityId: shop.id,
+        isSandbox: shop.isSandbox,
       });
 
       res.json({ crmConfig: next });
@@ -1878,6 +1388,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/clients/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, false);
       if (!shop) return;
       const clientId = Number(req.params['id']);
@@ -1885,58 +1396,28 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Cliente inválido.' });
         return;
       }
-      const [client] = await db
-        .select()
-        .from(clients)
-        .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)))
-        .limit(1);
+      const client = await ctx.clients.findById(shop.id, clientId);
       if (!client) {
         res.status(404).json({ error: 'Cliente não encontrado.' });
         return;
       }
 
       const [clientAppts, notesList, photosList, profs] = await Promise.all([
-        db
-          .select()
-          .from(appointments)
-          .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.clientId, clientId)))
-          .orderBy(desc(appointments.date), desc(appointments.startMinutes)),
-        db
-          .select()
-          .from(clientActivityNotes)
-          .where(
-            and(
-              eq(clientActivityNotes.barbershopId, shop.id),
-              eq(clientActivityNotes.clientId, clientId),
-            ),
-          )
-          .orderBy(desc(clientActivityNotes.createdAt)),
-        db
-          .select({
-            id: clientCutPhotos.id,
-            barbershopId: clientCutPhotos.barbershopId,
-            clientId: clientCutPhotos.clientId,
-            appointmentId: clientCutPhotos.appointmentId,
-            professionalId: clientCutPhotos.professionalId,
-            imageUrl: clientCutPhotos.imageUrl,
-            imageMimeType: clientCutPhotos.imageMimeType,
-            caption: clientCutPhotos.caption,
-            consentGranted: clientCutPhotos.consentGranted,
-            isPrivate: clientCutPhotos.isPrivate,
-            takenAt: clientCutPhotos.takenAt,
-            createdAt: clientCutPhotos.createdAt,
-            hasData: sql<boolean>`${clientCutPhotos.imageData} IS NOT NULL`,
-          })
-          .from(clientCutPhotos)
-          .where(
-            and(eq(clientCutPhotos.barbershopId, shop.id), eq(clientCutPhotos.clientId, clientId)),
-          )
-          .orderBy(desc(clientCutPhotos.takenAt), desc(clientCutPhotos.createdAt)),
-        db
-          .select({ id: professionals.id, name: professionals.name, photoUrl: professionals.photoUrl })
-          .from(professionals)
-          .where(eq(professionals.barbershopId, shop.id)),
+        ctx.appointments.listByClient(shop.id, clientId),
+        ctx.crm.listNotes(shop.id, clientId),
+        ctx.crm.listCutPhotos(shop.id, clientId),
+        ctx.professionals.listByShop(shop.id),
       ]);
+
+      clientAppts.sort((a, b) =>
+        b.date === a.date ? b.startMinutes - a.startMinutes : b.date.localeCompare(a.date),
+      );
+      notesList.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      photosList.sort((a, b) =>
+        b.takenAt === a.takenAt
+          ? b.createdAt.getTime() - a.createdAt.getTime()
+          : b.takenAt.localeCompare(a.takenAt),
+      );
 
       const profMap = new Map(profs.map((p) => [p.id, p]));
       const apptMap = new Map(clientAppts.map((a) => [a.id, a]));
@@ -1945,7 +1426,9 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         client: serializeClient(client),
         appointments: clientAppts.map((a) => ({
           ...a,
+          effectiveCompletedAt: a.effectiveCompletedAt ? a.effectiveCompletedAt.toISOString() : null,
           createdAt: a.createdAt.toISOString(),
+          updatedAt: a.updatedAt.toISOString(),
           professionalName: profMap.get(a.professionalId)?.name ?? 'Profissional',
           professionalPhoto: profMap.get(a.professionalId)?.photoUrl ?? null,
         })),
@@ -1962,7 +1445,9 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           professionalName: p.professionalId ? (profMap.get(p.professionalId)?.name ?? null) : null,
           serviceName: p.appointmentId ? (apptMap.get(p.appointmentId)?.serviceNameSnapshot ?? null) : null,
           imageUrl: p.imageUrl,
-          hasBinaryData: Boolean(p.hasData),
+          hasBinaryData: Boolean(
+            p.imageData || (p.imageUrl && p.imageUrl.startsWith('/api/storage/')),
+          ),
           caption: p.caption,
           consentGranted: p.consentGranted,
           isPrivate: p.isPrivate,
@@ -1978,6 +1463,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/clients/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const clientId = Number(req.params['id']);
@@ -2007,11 +1493,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         return;
       }
 
-      const [existing] = await db
-        .select()
-        .from(clients)
-        .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)))
-        .limit(1);
+      const existing = await ctx.clients.findById(shop.id, clientId);
       if (!existing) {
         res.status(404).json({ error: 'Cliente não encontrado.' });
         return;
@@ -2019,13 +1501,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
       const d = parsed.data;
       if (d.preferredProfessionalId) {
-        const [prof] = await db
-          .select({ id: professionals.id })
-          .from(professionals)
-          .where(
-            and(eq(professionals.id, d.preferredProfessionalId), eq(professionals.barbershopId, shop.id)),
-          )
-          .limit(1);
+        const prof = await ctx.professionals.findById(shop.id, d.preferredProfessionalId);
         if (!prof) {
           res.status(400).json({ error: 'Profissional inválido.' });
           return;
@@ -2036,37 +1512,37 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
       const nowTs = new Date();
       const promoChanged = d.promoConsent !== undefined && d.promoConsent !== existing.promoConsent;
       const photoChanged = d.photoConsent !== undefined && d.photoConsent !== existing.photoConsent;
-      const [updated] = await db
-        .update(clients)
-        .set({
-          name: d.name ?? existing.name,
-          whatsapp: nextWhatsapp,
-          normalizedPhone: normalizePhone(nextWhatsapp) || existing.normalizedPhone,
-          email: d.email !== undefined ? (d.email || null) : existing.email,
-          birthDate: d.birthDate !== undefined ? (d.birthDate || null) : existing.birthDate,
-          notes: d.notes ?? existing.notes,
-          preferences: d.preferences ?? existing.preferences,
-          preferredProfessionalId:
-            d.preferredProfessionalId !== undefined
-              ? d.preferredProfessionalId
-              : existing.preferredProfessionalId,
-          appointmentRemindersConsent:
-            d.appointmentRemindersConsent ?? existing.appointmentRemindersConsent,
-          promoConsent: d.promoConsent ?? existing.promoConsent,
-          promoConsentAt: promoChanged ? nowTs : existing.promoConsentAt,
-          promoConsentSource: promoChanged ? d.consentSource : existing.promoConsentSource,
-          promoConsentBy: promoChanged ? (req.authUser?.id ?? null) : existing.promoConsentBy,
-          photoConsent: d.photoConsent ?? existing.photoConsent,
-          photoConsentAt: photoChanged ? nowTs : existing.photoConsentAt,
-          photoConsentSource: photoChanged ? d.consentSource : existing.photoConsentSource,
-          photoConsentBy: photoChanged ? (req.authUser?.id ?? null) : existing.photoConsentBy,
-          status: d.status ?? existing.status,
-          tagsJson: d.tagsJson ?? existing.tagsJson,
-          sharedPhoneFlag: d.sharedPhoneFlag ?? existing.sharedPhoneFlag,
-          updatedAt: nowTs,
-        })
-        .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)))
-        .returning();
+      const updated = await ctx.clients.update(shop.id, clientId, {
+        name: d.name ?? existing.name,
+        whatsapp: nextWhatsapp,
+        normalizedPhone: normalizePhone(nextWhatsapp) || existing.normalizedPhone,
+        email: d.email !== undefined ? (d.email || null) : existing.email,
+        birthDate: d.birthDate !== undefined ? (d.birthDate || null) : existing.birthDate,
+        notes: d.notes ?? existing.notes,
+        preferences: d.preferences ?? existing.preferences,
+        preferredProfessionalId:
+          d.preferredProfessionalId !== undefined
+            ? d.preferredProfessionalId
+            : existing.preferredProfessionalId,
+        appointmentRemindersConsent:
+          d.appointmentRemindersConsent ?? existing.appointmentRemindersConsent,
+        promoConsent: d.promoConsent ?? existing.promoConsent,
+        promoConsentAt: promoChanged ? nowTs : existing.promoConsentAt,
+        promoConsentSource: promoChanged ? d.consentSource : existing.promoConsentSource,
+        promoConsentBy: promoChanged ? (req.authUser?.id ?? null) : existing.promoConsentBy,
+        photoConsent: d.photoConsent ?? existing.photoConsent,
+        photoConsentAt: photoChanged ? nowTs : existing.photoConsentAt,
+        photoConsentSource: photoChanged ? d.consentSource : existing.photoConsentSource,
+        photoConsentBy: photoChanged ? (req.authUser?.id ?? null) : existing.photoConsentBy,
+        status: d.status ?? existing.status,
+        tagsJson: d.tagsJson ?? existing.tagsJson,
+        sharedPhoneFlag: d.sharedPhoneFlag ?? existing.sharedPhoneFlag,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Cliente não encontrado.' });
+        return;
+      }
 
       await recordAudit({
         barbershopId: shop.id,
@@ -2075,10 +1551,15 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         entityType: 'client',
         entityId: updated.id,
         details: { fields: Object.keys(d) },
+        isSandbox: shop.isSandbox,
       });
 
       res.json(serializeClient(updated));
     } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
       console.error('Update client failed:', err);
       res.status(500).json({ error: 'Erro ao atualizar cliente.' });
     }
@@ -2086,6 +1567,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.delete('/api/clients/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const clientId = Number(req.params['id']);
@@ -2093,19 +1575,12 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Cliente inválido.' });
         return;
       }
-      const [existing] = await db
-        .select({ id: clients.id })
-        .from(clients)
-        .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)))
-        .limit(1);
+      const existing = await ctx.clients.findById(shop.id, clientId);
       if (!existing) {
         res.status(404).json({ error: 'Cliente não encontrado.' });
         return;
       }
-      // Remove personal profile, photos and notes (ON DELETE CASCADE); appointments keep financial snapshots with client_id set null
-      await db
-        .delete(clients)
-        .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)));
+      await ctx.clients.remove(shop.id, clientId);
 
       await recordAudit({
         barbershopId: shop.id,
@@ -2113,6 +1588,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         action: 'client.deleted',
         entityType: 'client',
         entityId: clientId,
+        isSandbox: shop.isSandbox,
       });
 
       res.json({ ok: true });
@@ -2124,6 +1600,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.post('/api/clients/:id/notes', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const clientId = Number(req.params['id']);
@@ -2135,25 +1612,18 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: parsed.success ? 'Cliente inválido.' : parsed.error.issues[0]?.message });
         return;
       }
-      const [client] = await db
-        .select({ id: clients.id })
-        .from(clients)
-        .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)))
-        .limit(1);
+      const client = await ctx.clients.findById(shop.id, clientId);
       if (!client) {
         res.status(404).json({ error: 'Cliente não encontrado.' });
         return;
       }
-      const [note] = await db
-        .insert(clientActivityNotes)
-        .values({
-          barbershopId: shop.id,
-          clientId,
-          userId: req.authUser?.id && req.authUser.id > 0 ? req.authUser.id : null,
-          authorName: req.authUser?.name || 'Equipe',
-          content: parsed.data.content,
-        })
-        .returning();
+      const note = await ctx.crm.addNote({
+        barbershopId: shop.id,
+        clientId,
+        userId: req.authUser?.id && req.authUser.id > 0 ? req.authUser.id : null,
+        authorName: req.authUser?.name || 'Equipe',
+        content: parsed.data.content,
+      });
 
       await recordAudit({
         barbershopId: shop.id,
@@ -2161,6 +1631,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         action: 'client.note_added',
         entityType: 'client',
         entityId: clientId,
+        isSandbox: shop.isSandbox,
       });
 
       res.status(201).json({ ...note, createdAt: note.createdAt.toISOString() });
@@ -2176,6 +1647,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
     requireAuth,
     async (req: AuthRequest, res) => {
       try {
+        const ctx = getDatabaseContext();
         const shop = await resolveTenant(req, res, true);
         if (!shop) return;
         const clientId = Number(req.params['id']);
@@ -2199,20 +1671,16 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           });
           return;
         }
-        const [client] = await db
-          .select({ id: clients.id })
-          .from(clients)
-          .where(and(eq(clients.id, clientId), eq(clients.barbershopId, shop.id)))
-          .limit(1);
+        const client = await ctx.clients.findById(shop.id, clientId);
         if (!client) {
           res.status(404).json({ error: 'Cliente não encontrado.' });
           return;
         }
 
         const d = parsed.data;
-        const safeUrl = d.imageUrl ? safeOptionalUrl(d.imageUrl) : null;
-        let cleanBase64: string | null = null;
+        let finalImageUrl: string | null = d.imageUrl ? safeOptionalUrl(d.imageUrl) : null;
         let mime: string | null = null;
+        let storedViaProvider = false;
 
         if (d.imageBase64 && d.imageMimeType) {
           const stripped = d.imageBase64.replace(/^data:image\/(jpeg|png|webp);base64,/, '');
@@ -2221,43 +1689,39 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
             res.status(400).json({ error: 'Imagem inválida ou maior que 1 MB após compressão.' });
             return;
           }
-          cleanBase64 = stripped;
-          mime = d.imageMimeType;
+          // Always offload binary image payloads out of Firestore/DB documents into the StorageProvider.
+          const stored = await resolveStorageProvider().saveBase64Image({
+            barbershopId: shop.id,
+            folder: 'cut_photos',
+            entityId: `c${clientId}-${Date.now()}`,
+            dataUriOrBase64: d.imageBase64,
+            mimeType: d.imageMimeType,
+            consentGranted: true,
+            isPrivate: d.isPrivate,
+          });
+          finalImageUrl = stored.publicUrl;
+          mime = stored.mimeType;
+          storedViaProvider = true;
         }
 
-        if (!safeUrl && !cleanBase64) {
+        if (!finalImageUrl) {
           res.status(400).json({ error: 'Envie uma foto válida ou informe uma URL segura.' });
           return;
         }
 
-        const [photo] = await db
-          .insert(clientCutPhotos)
-          .values({
-            barbershopId: shop.id,
-            clientId,
-            appointmentId: d.appointmentId ?? null,
-            professionalId: d.professionalId ?? null,
-            imageUrl: safeUrl,
-            imageData: cleanBase64,
-            imageMimeType: mime,
-            caption: d.caption,
-            consentGranted: true,
-            isPrivate: d.isPrivate,
-            takenAt: d.takenAt || toDateKey(new Date()),
-          })
-          .returning({
-            id: clientCutPhotos.id,
-            barbershopId: clientCutPhotos.barbershopId,
-            clientId: clientCutPhotos.clientId,
-            appointmentId: clientCutPhotos.appointmentId,
-            professionalId: clientCutPhotos.professionalId,
-            imageUrl: clientCutPhotos.imageUrl,
-            caption: clientCutPhotos.caption,
-            consentGranted: clientCutPhotos.consentGranted,
-            isPrivate: clientCutPhotos.isPrivate,
-            takenAt: clientCutPhotos.takenAt,
-            createdAt: clientCutPhotos.createdAt,
-          });
+        const photo = await ctx.crm.addCutPhoto({
+          barbershopId: shop.id,
+          clientId,
+          appointmentId: d.appointmentId ?? null,
+          professionalId: d.professionalId ?? null,
+          imageUrl: finalImageUrl,
+          imageData: null,
+          imageMimeType: mime,
+          caption: d.caption,
+          consentGranted: true,
+          isPrivate: d.isPrivate,
+          takenAt: d.takenAt || toDateKey(new Date()),
+        });
 
         await recordAudit({
           barbershopId: shop.id,
@@ -2265,15 +1729,29 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           action: 'client.photo_added',
           entityType: 'client_cut_photo',
           entityId: photo.id,
-          details: { clientId, isPrivate: photo.isPrivate },
+          details: { clientId, isPrivate: photo.isPrivate, offloaded: storedViaProvider },
+          isSandbox: shop.isSandbox,
         });
 
         res.status(201).json({
-          ...photo,
-          hasBinaryData: Boolean(cleanBase64),
+          id: photo.id,
+          barbershopId: photo.barbershopId,
+          clientId: photo.clientId,
+          appointmentId: photo.appointmentId,
+          professionalId: photo.professionalId,
+          imageUrl: photo.imageUrl,
+          caption: photo.caption,
+          consentGranted: photo.consentGranted,
+          isPrivate: photo.isPrivate,
+          takenAt: photo.takenAt,
+          hasBinaryData: storedViaProvider,
           createdAt: photo.createdAt.toISOString(),
         });
       } catch (err) {
+        if (err instanceof ValidationError) {
+          res.status(400).json({ error: err.message });
+          return;
+        }
         console.error('Upload client photo failed:', err);
         res.status(500).json({ error: 'Erro ao salvar foto do corte.' });
       }
@@ -2282,6 +1760,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/clients/:id/photos/:photoId/file', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, false);
       if (!shop) return;
       const clientId = Number(req.params['id']);
@@ -2290,21 +1769,33 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).end();
         return;
       }
-      const [photo] = await db
-        .select({
-          imageData: clientCutPhotos.imageData,
-          imageMimeType: clientCutPhotos.imageMimeType,
-        })
-        .from(clientCutPhotos)
-        .where(
-          and(
-            eq(clientCutPhotos.id, photoId),
-            eq(clientCutPhotos.clientId, clientId),
-            eq(clientCutPhotos.barbershopId, shop.id),
-          ),
-        )
-        .limit(1);
-      if (!photo || !photo.imageData) {
+      const photo = await ctx.crm.findCutPhoto(shop.id, photoId);
+      if (!photo || photo.clientId !== clientId) {
+        res.status(404).end();
+        return;
+      }
+      if (photo.imageUrl && photo.imageUrl.startsWith('/api/storage/')) {
+        const match = /^\/api\/storage\/(?:private|public)\/(shop_\d+\/(?:clients|cut_photos)\/[a-zA-Z0-9._-]+)$/.exec(
+          photo.imageUrl,
+        );
+        if (!match || !match[1].startsWith(`shop_${shop.id}/`)) {
+          res.status(403).end();
+          return;
+        }
+        const buf = await resolveStorageProvider().readObject(match[1]);
+        if (!buf) {
+          res.status(404).end();
+          return;
+        }
+        const ext = path.extname(match[1]).toLowerCase();
+        const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+        res.setHeader('Content-Type', mime);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.send(buf);
+        return;
+      }
+      if (!photo.imageData) {
         res.status(404).end();
         return;
       }
@@ -2325,6 +1816,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.delete('/api/clients/:id/photos/:photoId', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const shop = await resolveTenant(req, res, true);
       if (!shop) return;
       const clientId = Number(req.params['id']);
@@ -2333,21 +1825,25 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Identificador inválido.' });
         return;
       }
-      await db
-        .delete(clientCutPhotos)
-        .where(
-          and(
-            eq(clientCutPhotos.id, photoId),
-            eq(clientCutPhotos.clientId, clientId),
-            eq(clientCutPhotos.barbershopId, shop.id),
-          ),
-        );
+      const existing = await ctx.crm.findCutPhoto(shop.id, photoId);
+      if (existing && existing.clientId === clientId) {
+        if (existing.imageUrl && existing.imageUrl.startsWith('/api/storage/')) {
+          const match = /^\/api\/storage\/(?:private|public)\/(shop_\d+\/(?:clients|cut_photos)\/[a-zA-Z0-9._-]+)$/.exec(
+            existing.imageUrl,
+          );
+          if (match && match[1].startsWith(`shop_${shop.id}/`)) {
+            await resolveStorageProvider().deleteObject(match[1]).catch(() => false);
+          }
+        }
+        await ctx.crm.deleteCutPhoto(shop.id, photoId);
+      }
       await recordAudit({
         barbershopId: shop.id,
         userId: req.authUser?.id,
         action: 'client.photo_deleted',
         entityType: 'client_cut_photo',
         entityId: photoId,
+        isSandbox: shop.isSandbox,
       });
       res.json({ ok: true });
     } catch (err) {
@@ -2361,6 +1857,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   app.get('/api/public/:slug', async (req, res) => {
     try {
+      const ctx = getDatabaseContext();
       const slug = slugify(String(req.params['slug'] || ''));
       if (!slug) {
         res.status(404).json({ error: 'Estabelecimento não encontrado.' });
@@ -2369,46 +1866,20 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
       if (slug === DEMO_SLUG) {
         await ensureDemoTenant();
       }
-      const [shop] = await db.select().from(barbershops).where(eq(barbershops.slug, slug)).limit(1);
+      const shop = await ctx.barbershops.findBySlug(slug);
       if (!shop || (!shop.isPublished && !shop.isDemo)) {
         res.status(404).json({ error: 'Esta página de agendamento não está disponível.' });
         return;
       }
       const [profs, svcs, prods] = await Promise.all([
-        db
-          .select({
-            id: professionals.id,
-            barbershopId: professionals.barbershopId,
-            name: professionals.name,
-            displayName: professionals.displayName,
-            specialty: professionals.specialty,
-            bio: professionals.bio,
-            photoUrl: professionals.photoUrl,
-            workHoursJson: professionals.workHoursJson,
-            isActive: professionals.isActive,
-          })
-          .from(professionals)
-          .where(and(eq(professionals.barbershopId, shop.id), eq(professionals.isActive, true)))
-          .orderBy(professionals.id),
-        db
-          .select()
-          .from(services)
-          .where(and(eq(services.barbershopId, shop.id), eq(services.isActive, true)))
-          .orderBy(services.id),
-        shop.showProducts
-          ? db
-              .select()
-              .from(products)
-              .where(
-                and(
-                  eq(products.barbershopId, shop.id),
-                  eq(products.isActive, true),
-                  eq(products.showOnPublic, true),
-                ),
-              )
-              .orderBy(products.id)
-          : Promise.resolve([]),
+        ctx.professionals.listByShop(shop.id, true),
+        ctx.services.listByShop(shop.id, true),
+        shop.showProducts ? ctx.products.listByShop(shop.id, true) : Promise.resolve([]),
       ]);
+
+      profs.sort((a, b) => a.id - b.id);
+      svcs.sort((a, b) => a.id - b.id);
+      const publicProds = prods.filter((p) => p.showOnPublic).sort((a, b) => a.id - b.id);
 
       const blocked = isSubscriptionBlocked({
         isDemo: shop.isDemo,
@@ -2439,9 +1910,19 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           isDemo: shop.isDemo,
           acceptingBookings: !blocked,
         },
-        professionals: profs,
+        professionals: profs.map((p) => ({
+          id: p.id,
+          barbershopId: p.barbershopId,
+          name: p.name,
+          displayName: p.displayName,
+          specialty: p.specialty,
+          bio: p.bio,
+          photoUrl: p.photoUrl,
+          workHoursJson: p.workHoursJson,
+          isActive: p.isActive,
+        })),
         services: svcs,
-        products: prods,
+        products: publicProds,
       });
     } catch (err) {
       console.error('Public profile failed:', err);
@@ -2451,6 +1932,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/public/:slug/availability', async (req, res) => {
     try {
+      const ctx = getDatabaseContext();
       const slug = slugify(String(req.params['slug'] || ''));
       const date = String(req.query['date'] || '');
       const serviceId = Number(req.query['serviceId']);
@@ -2461,51 +1943,21 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Parâmetros inválidos.' });
         return;
       }
-      const [shop] = await db.select().from(barbershops).where(eq(barbershops.slug, slug)).limit(1);
+      const shop = await ctx.barbershops.findBySlug(slug);
       if (!shop || (!shop.isPublished && !shop.isDemo)) {
         res.status(404).json({ error: 'Barbearia não encontrada.' });
         return;
       }
-      const [svc] = await db
-        .select()
-        .from(services)
-        .where(and(eq(services.id, serviceId), eq(services.barbershopId, shop.id), eq(services.isActive, true)))
-        .limit(1);
-      if (!svc) {
+      const { slots, foundService } = await getAvailabilityOp(ctx, {
+        shop,
+        date,
+        serviceId,
+        professionalId,
+      });
+      if (!foundService) {
         res.json({ slots: [] });
         return;
       }
-      const [profs, dayAppts] = await Promise.all([
-        db
-          .select({
-            id: professionals.id,
-            isActive: professionals.isActive,
-            workHoursJson: professionals.workHoursJson,
-          })
-          .from(professionals)
-          .where(and(eq(professionals.barbershopId, shop.id), eq(professionals.isActive, true))),
-        db
-          .select({
-            id: appointments.id,
-            professionalId: appointments.professionalId,
-            date: appointments.date,
-            startMinutes: appointments.startMinutes,
-            endMinutes: appointments.endMinutes,
-            status: appointments.status,
-          })
-          .from(appointments)
-          .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.date, date))),
-      ]);
-      const slots = computeAvailableSlots({
-        date,
-        durationMinutes: svc.durationMinutes,
-        businessHours: shop.businessHoursJson,
-        professionals: profs,
-        existingAppointments: dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        preferredProfessionalId: professionalId,
-        timeZone: DEFAULT_TIMEZONE,
-        stepMinutes: 15,
-      });
       res.json({ slots, timeZone: DEFAULT_TIMEZONE, todayKey: getTodayKeyInZone(DEFAULT_TIMEZONE) });
     } catch (err) {
       console.error('Public availability failed:', err);
@@ -2515,6 +1967,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/public/:slug/next-available', async (req, res) => {
     try {
+      const ctx = getDatabaseContext();
       const slug = slugify(String(req.params['slug'] || ''));
       const serviceId = Number(req.query['serviceId']);
       const profRaw = req.query['professionalId'];
@@ -2524,58 +1977,16 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Parâmetros inválidos.' });
         return;
       }
-      const [shop] = await db.select().from(barbershops).where(eq(barbershops.slug, slug)).limit(1);
+      const shop = await ctx.barbershops.findBySlug(slug);
       if (!shop || (!shop.isPublished && !shop.isDemo)) {
         res.status(404).json({ error: 'Barbearia não encontrada.' });
         return;
       }
-      const [svc] = await db
-        .select()
-        .from(services)
-        .where(and(eq(services.id, serviceId), eq(services.barbershopId, shop.id), eq(services.isActive, true)))
-        .limit(1);
-      if (!svc) {
-        res.json({ next: null });
-        return;
-      }
-
-      const now = new Date();
-      const todayKey = getTodayKeyInZone(DEFAULT_TIMEZONE, now);
-      const [profs, upcomingAppts] = await Promise.all([
-        db
-          .select({
-            id: professionals.id,
-            name: professionals.name,
-            isActive: professionals.isActive,
-            workHoursJson: professionals.workHoursJson,
-          })
-          .from(professionals)
-          .where(and(eq(professionals.barbershopId, shop.id), eq(professionals.isActive, true))),
-        db
-          .select({
-            id: appointments.id,
-            professionalId: appointments.professionalId,
-            date: appointments.date,
-            startMinutes: appointments.startMinutes,
-            endMinutes: appointments.endMinutes,
-            status: appointments.status,
-          })
-          .from(appointments)
-          .where(and(eq(appointments.barbershopId, shop.id), sql`${appointments.date} >= ${todayKey}`)),
-      ]);
-
-      const next = findNextAvailableSlot({
-        durationMinutes: svc.durationMinutes,
-        businessHours: shop.businessHoursJson,
-        professionals: profs,
-        existingAppointments: upcomingAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        preferredProfessionalId: professionalId,
-        now,
-        timeZone: DEFAULT_TIMEZONE,
-        maxDaysAhead: 30,
-        stepMinutes: 15,
+      const { next, todayKey } = await getNextAvailableOp(ctx, {
+        shop,
+        serviceId,
+        professionalId,
       });
-
       res.json({ next, timeZone: DEFAULT_TIMEZONE, todayKey });
     } catch (err) {
       console.error('Public next-available failed:', err);
@@ -2587,80 +1998,84 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
     '/api/public/:slug/appointments',
     createRateLimitMiddleware(RATE_LIMIT_POLICIES.publicBooking),
     async (req, res) => {
-    try {
-      const slug = slugify(String(req.params['slug'] || ''));
-      const [shop] = await db.select().from(barbershops).where(eq(barbershops.slug, slug)).limit(1);
-      if (!shop || (!shop.isPublished && !shop.isDemo)) {
-        res.status(404).json({ error: 'Estabelecimento não encontrado.' });
-        return;
-      }
-      if (
-        isSubscriptionBlocked({
-          isDemo: shop.isDemo,
-          subscriptionStatus: shop.subscriptionStatus as 'active',
-          subscriptionExpiresAt: shop.subscriptionExpiresAt.toISOString(),
-        })
-      ) {
-        res.status(403).json({ error: 'Este estabelecimento está temporariamente indisponível para agendamentos.' });
-        return;
-      }
+      try {
+        const ctx = getDatabaseContext();
+        const slug = slugify(String(req.params['slug'] || ''));
+        const shop = await ctx.barbershops.findBySlug(slug);
+        if (!shop || (!shop.isPublished && !shop.isDemo)) {
+          res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+          return;
+        }
+        if (
+          isSubscriptionBlocked({
+            isDemo: shop.isDemo,
+            subscriptionStatus: shop.subscriptionStatus as 'active',
+            subscriptionExpiresAt: shop.subscriptionExpiresAt.toISOString(),
+          })
+        ) {
+          res.status(403).json({
+            error: 'Este estabelecimento está temporariamente indisponível para agendamentos.',
+          });
+          return;
+        }
 
-      const schema = z.object({
-        serviceId: z.number().int().positive(),
-        professionalId: z.number().int().positive().nullable().default(null),
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        startMinutes: z.number().int().min(0).max(1439),
-        clientName: z.string().trim().min(2, 'Informe seu nome.').max(120),
-        clientWhatsapp: z.string().trim().min(10, 'Informe um WhatsApp válido com DDD.').max(32),
-        clientEmail: z.string().trim().email('E-mail inválido.').optional().or(z.literal('')).nullable(),
-        notes: z.string().max(400).optional().default(''),
-      });
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Verifique os dados informados.' });
-        return;
+        const schema = z.object({
+          serviceId: z.number().int().positive(),
+          professionalId: z.number().int().positive().nullable().default(null),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          startMinutes: z.number().int().min(0).max(1439),
+          clientName: z.string().trim().min(2, 'Informe seu nome.').max(120),
+          clientWhatsapp: z.string().trim().min(10, 'Informe um WhatsApp válido com DDD.').max(32),
+          clientEmail: z.string().trim().email('E-mail inválido.').optional().or(z.literal('')).nullable(),
+          notes: z.string().max(400).optional().default(''),
+        });
+        const parsed = schema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message || 'Verifique os dados informados.' });
+          return;
+        }
+        const d = parsed.data;
+        const result = await bookAppointmentOp(ctx, {
+          shop,
+          serviceId: d.serviceId,
+          professionalId: d.professionalId,
+          date: d.date,
+          startMinutes: d.startMinutes,
+          clientName: d.clientName,
+          clientWhatsapp: d.clientWhatsapp,
+          clientEmail: d.clientEmail || null,
+          notes: d.notes,
+          source: 'public',
+          status: 'pending',
+          allowPast: false,
+        });
+        if ('error' in result) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        const a = result.appointment;
+        res.status(201).json({
+          ticket: {
+            code: a.code,
+            barbershopName: shop.name,
+            barbershopAddress: [shop.address, shop.city, shop.state].filter(Boolean).join(' — '),
+            barbershopWhatsapp: shop.whatsapp,
+            serviceName: a.serviceNameSnapshot,
+            professionalName: a.professionalName,
+            date: a.date,
+            startMinutes: a.startMinutes,
+            endMinutes: a.endMinutes,
+            priceCents: a.priceCentsSnapshot,
+            clientName: a.clientName,
+            status: a.status,
+          },
+        });
+      } catch (err) {
+        console.error('Public booking failed:', err);
+        res.status(500).json({ error: 'Não foi possível concluir a reserva agora.' });
       }
-      const d = parsed.data;
-      const result = await bookAppointmentAtomically({
-        shop,
-        serviceId: d.serviceId,
-        professionalId: d.professionalId,
-        date: d.date,
-        startMinutes: d.startMinutes,
-        clientName: d.clientName,
-        clientWhatsapp: d.clientWhatsapp,
-        clientEmail: d.clientEmail || null,
-        notes: d.notes,
-        source: 'public',
-        status: 'pending',
-        allowPast: false,
-      });
-      if ('error' in result) {
-        res.status(result.status).json({ error: result.error });
-        return;
-      }
-      const a = result.appointment;
-      res.status(201).json({
-        ticket: {
-          code: a.code,
-          barbershopName: shop.name,
-          barbershopAddress: [shop.address, shop.city, shop.state].filter(Boolean).join(' — '),
-          barbershopWhatsapp: shop.whatsapp,
-          serviceName: a.serviceNameSnapshot,
-          professionalName: a.professionalName,
-          date: a.date,
-          startMinutes: a.startMinutes,
-          endMinutes: a.endMinutes,
-          priceCents: a.priceCentsSnapshot,
-          clientName: a.clientName,
-          status: a.status,
-        },
-      });
-    } catch (err) {
-      console.error('Public booking failed:', err);
-      res.status(500).json({ error: 'Não foi possível concluir a reserva agora.' });
-    }
-  });
+    },
+  );
 
   app.post('/api/public/support', async (req, res) => {
     try {
@@ -2675,7 +2090,10 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Preencha todos os campos.' });
         return;
       }
-      const [ticket] = await db.insert(supportTickets).values(parsed.data).returning();
+      const ticket = await getDatabaseContext().support.createTicket({
+        ...parsed.data,
+        status: 'open',
+      });
       res.status(201).json({ ok: true, id: ticket.id });
     } catch (err) {
       console.error('Support ticket failed:', err);
@@ -2692,163 +2110,28 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
     createRateLimitMiddleware(RATE_LIMIT_POLICIES.checkout),
     async (req: AuthRequest, res) => {
       try {
+        const ctx = getDatabaseContext();
         const shop = await resolveTenant(req, res, false);
         if (!shop) return;
-        if (shop.isSandbox) {
-          res.status(403).json({
-            error: 'Cobranças reais estão bloqueadas no ambiente Sandbox isolado.',
-          });
-          return;
-        }
-        const cfg = getEnvConfig();
-        if (cfg.isProduction && cfg.mercadoPago.accessTokenConfigured && !cfg.mercadoPago.webhookSecretConfigured) {
-          logStructured({
-            level: 'critical',
-            category: 'webhook',
-            correlationId: req.correlationId,
-            route: '/api/subscription/checkout',
-            method: 'POST',
-            message: 'Checkout bloqueado: MERCADOPAGO_WEBHOOK_SECRET ausente em produção',
-            barbershopId: shop.id,
-            persist: true,
-          });
-          res.status(503).json({
-            error: 'Configuração de cobrança incompleta no servidor (segredo de webhook ausente).',
-          });
-          return;
-        }
-
         const schema = z.object({ plan: z.enum(['monthly', 'annual']) });
         const parsed = schema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: 'Plano inválido.' });
           return;
         }
-        const plan = parsed.data.plan;
-        const amountCents = PLAN_PRICES_CENTS[plan];
-
-        // Prevent duplicate pending charges within 5 minutes for the same plan
-        const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
-        const recent = await db
-          .select()
-          .from(subscriptionPayments)
-          .where(
-            and(
-              eq(subscriptionPayments.barbershopId, shop.id),
-              eq(subscriptionPayments.plan, plan),
-              eq(subscriptionPayments.status, 'pending'),
-            ),
-          )
-          .orderBy(desc(subscriptionPayments.createdAt))
-          .limit(1);
-
-        if (recent[0] && recent[0].createdAt > fiveMinAgo && recent[0].checkoutUrl) {
-          res.json({
-            configured: true,
-            checkoutUrl: recent[0].checkoutUrl,
-            paymentId: recent[0].id,
-            status: 'pending',
-            reused: true,
-          });
-          return;
-        }
-
-        const idempotencyKey = `ibarbear-${shop.id}-${plan}-${crypto.randomUUID()}`;
-        const [payment] = await db
-          .insert(subscriptionPayments)
-          .values({
-            barbershopId: shop.id,
-            plan,
-            amountCents,
-            status: 'pending',
-            paymentMethod: 'mercadopago',
-            idempotencyKey,
-          })
-          .returning();
-
-        const mpToken = cfg.mercadoPago.accessToken;
-        const appUrl =
-          cfg.appUrl ||
-          `${req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.headers['x-forwarded-host'] || req.headers.host}`;
-
-        if (!mpToken) {
-          res.json({
-            configured: false,
-            paymentId: payment.id,
-            status: 'pending',
-            message:
-              'Intenção de cobrança registrada como pendente. Configure MERCADOPAGO_ACCESS_TOKEN e MERCADOPAGO_WEBHOOK_SECRET nos segredos do ambiente para liberar o checkout oficial e a ativação automática via webhook.',
-          });
-          return;
-        }
-
-        const mpResponse = await fetch('https://api.mercadopago.com/checkout/preferences', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${mpToken}`,
-            'Content-Type': 'application/json',
-            'X-Idempotency-Key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            items: [
-              {
-                id: `ibarbear-${plan}`,
-                title:
-                  plan === 'annual'
-                    ? 'IBarbear Profissional — Plano Anual'
-                    : 'IBarbear Profissional — Plano Mensal',
-                quantity: 1,
-                currency_id: 'BRL',
-                unit_price: amountCents / 100,
-              },
-            ],
-            payer: { email: req.authUser!.email },
-            external_reference: String(payment.id),
-            notification_url: `${appUrl.replace(/\/$/, '')}/api/webhooks/mercadopago`,
-            back_urls: {
-              success: `${appUrl.replace(/\/$/, '')}/app?module=assinatura&payment=return`,
-              pending: `${appUrl.replace(/\/$/, '')}/app?module=assinatura&payment=pending`,
-              failure: `${appUrl.replace(/\/$/, '')}/app?module=assinatura&payment=failure`,
-            },
-            auto_return: 'approved',
-          }),
+        const appBaseUrl = `${req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.headers['x-forwarded-host'] || req.headers.host}`;
+        const result = await createSubscriptionCheckoutOp(ctx, {
+          shop,
+          userEmail: req.authUser!.email,
+          plan: parsed.data.plan,
+          appBaseUrl,
+          correlationId: req.correlationId,
         });
-
-        const mpData = (await mpResponse.json()) as {
-          id?: string;
-          init_point?: string;
-          sandbox_init_point?: string;
-          message?: string;
-        };
-        if (!mpResponse.ok || (!mpData.init_point && !mpData.sandbox_init_point)) {
-          logStructured({
-            level: 'error',
-            category: 'integration',
-            correlationId: req.correlationId,
-            route: '/api/subscription/checkout',
-            method: 'POST',
-            statusCode: 502,
-            message: 'Mercado Pago retornou erro ao criar preferência de checkout',
-            details: { status: mpResponse.status },
-            barbershopId: shop.id,
-            persist: true,
-          });
-          res.status(502).json({ error: 'Não foi possível gerar o checkout no Mercado Pago.' });
+        if ('error' in result) {
+          res.status(result.status).json({ error: result.error });
           return;
         }
-
-        const checkoutUrl = mpData.init_point || mpData.sandbox_init_point!;
-        await db
-          .update(subscriptionPayments)
-          .set({ mpPreferenceId: mpData.id ?? null, checkoutUrl })
-          .where(eq(subscriptionPayments.id, payment.id));
-
-        res.json({
-          configured: true,
-          paymentId: payment.id,
-          checkoutUrl,
-          status: 'pending',
-        });
+        res.status(result.status).json(result.body);
       } catch (err) {
         logStructured({
           level: 'error',
@@ -2947,115 +2230,12 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         transaction_amount?: number;
       };
 
-      const localId = Number(mpPayment.external_reference);
-      if (!Number.isInteger(localId) || localId <= 0) {
-        res.status(200).json({ received: true, processed: false });
-        return;
-      }
-
-      await db.transaction(async (tx) => {
-        const [record] = await tx
-          .select()
-          .from(subscriptionPayments)
-          .where(eq(subscriptionPayments.id, localId))
-          .for('update')
-          .limit(1);
-        if (!record) return;
-
-        const match = validateMercadoPagoPaymentMatch({
-          paymentStatus: mpPayment.status,
-          currencyId: mpPayment.currency_id,
-          transactionAmount: mpPayment.transaction_amount,
-          collectorId: mpPayment.collector_id,
-          expectedAmountCents: record.amountCents,
-          expectedCurrency: 'BRL',
-          expectedCollectorId: cfg.mercadoPago.collectorId || undefined,
-          currentLocalStatus: record.status,
-        });
-
-        if (!match.allowed) {
-          if (match.reason !== 'already_approved_idempotent') {
-            logStructured({
-              level: 'critical',
-              category: 'webhook',
-              correlationId: req.correlationId,
-              route: '/api/webhooks/mercadopago',
-              message: `Divergência detectada em pagamento Mercado Pago #${mpPayment.id}: ${match.reason}`,
-              details: { paymentId: record.id, mpPaymentId: String(mpPayment.id), reason: match.reason },
-              barbershopId: record.barbershopId,
-              persist: true,
-            });
-          }
-          return;
-        }
-
-        const now = new Date();
-        const durationDays = record.plan === 'annual' ? 365 : 30;
-
-        if (match.nextStatus === 'approved') {
-          const [shop] = await tx
-            .select()
-            .from(barbershops)
-            .where(eq(barbershops.id, record.barbershopId))
-            .for('update')
-            .limit(1);
-          if (!shop) return;
-
-          const baseStart =
-            shop.subscriptionExpiresAt.getTime() > now.getTime()
-              ? shop.subscriptionExpiresAt
-              : now;
-          const periodEnd = new Date(baseStart.getTime() + durationDays * 86400000);
-
-          await tx
-            .update(subscriptionPayments)
-            .set({
-              status: 'approved',
-              mpPaymentId: String(mpPayment.id),
-              paymentMethod: mpPayment.payment_type_id || 'mercadopago',
-              paidAt: now,
-              periodStart: baseStart,
-              periodEnd,
-            })
-            .where(eq(subscriptionPayments.id, record.id));
-
-          await tx
-            .update(barbershops)
-            .set({
-              plan: record.plan,
-              subscriptionStatus: 'active',
-              subscriptionExpiresAt: periodEnd,
-              updatedAt: now,
-            })
-            .where(eq(barbershops.id, shop.id));
-
-          await tx.insert(auditLogs).values({
-            barbershopId: shop.id,
-            actorName: 'Webhook Mercado Pago',
-            actorRole: 'system',
-            module: 'assinatura',
-            action: 'subscription.webhook_approved',
-            entityType: 'subscription_payment',
-            entityId: String(record.id),
-            afterJson: {
-              mpPaymentId: String(mpPayment.id),
-              plan: record.plan,
-              amountCents: record.amountCents,
-              periodEnd: periodEnd.toISOString(),
-            },
-          });
-        } else {
-          await tx
-            .update(subscriptionPayments)
-            .set({
-              status: match.nextStatus,
-              mpPaymentId: String(mpPayment.id),
-            })
-            .where(eq(subscriptionPayments.id, record.id));
-        }
+      const { processed } = await processMercadoPagoWebhookOp(getDatabaseContext(), {
+        mpPayment,
+        correlationId: req.correlationId,
       });
 
-      res.status(200).json({ received: true, processed: true });
+      res.status(200).json({ received: true, processed });
     } catch (err) {
       logStructured({
         level: 'error',
@@ -3072,38 +2252,55 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/superadmin/overview', requireSuperadmin, async (_req, res) => {
     try {
+      const ctx = getDatabaseContext();
       await ensureDemoTenant();
-      const [shops, allUsers, apptAgg, profAgg, tickets, logs] = await Promise.all([
-        db.select().from(barbershops).orderBy(desc(barbershops.createdAt)),
-        db
-          .select({ id: users.id, name: users.name, email: users.email })
-          .from(users),
-        db
-          .select({
-            barbershopId: appointments.barbershopId,
-            total: sql<number>`count(*)::int`,
-            completedRev: sql<number>`coalesce(sum(case when ${appointments.status} = 'completed' then ${appointments.priceCentsSnapshot} else 0 end), 0)::int`,
-          })
-          .from(appointments)
-          .groupBy(appointments.barbershopId),
-        db
-          .select({
-            barbershopId: professionals.barbershopId,
-            total: sql<number>`count(*)::int`,
-          })
-          .from(professionals)
-          .groupBy(professionals.barbershopId),
-        db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(25),
-        db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(30),
+      const [shopsPage, tickets] = await Promise.all([
+        ctx.barbershops.listAll({ limit: 200 }),
+        ctx.support.listTickets(25),
+      ]);
+      const shops = [...shopsPage.items].sort(
+        (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+      );
+
+      const ownerIds = [...new Set(shops.map((s) => s.ownerId).filter((id) => id > 0))];
+      const ownerResults = await Promise.all(ownerIds.map((id) => ctx.users.findById(id)));
+      const userMap = new Map(
+        ownerResults.filter((u): u is NonNullable<typeof u> => Boolean(u)).map((u) => [u.id, u]),
+      );
+
+      const topShopsForStats = shops.slice(0, 50);
+      const [perShopStats, perShopLogs] = await Promise.all([
+        Promise.all(
+          topShopsForStats.map(async (s) => {
+            const [apptPage, profs] = await Promise.all([
+              ctx.appointments.listByShop(s.id, { limit: 1000 }),
+              ctx.professionals.listByShop(s.id),
+            ]);
+            const completedRev = apptPage.items
+              .filter((a) => a.status === 'completed')
+              .reduce((acc, a) => acc + a.priceCentsSnapshot, 0);
+            return {
+              shopId: s.id,
+              appointmentCount: apptPage.items.length,
+              professionalCount: profs.length,
+              completedRevenueCents: completedRev,
+            };
+          }),
+        ),
+        Promise.all(
+          shops.slice(0, 10).map((s) => ctx.audit.listByShop(s.id, { limit: 5 })),
+        ),
       ]);
 
-      const userMap = new Map(allUsers.map((u) => [u.id, u]));
-      const apptMap = new Map(apptAgg.map((a) => [a.barbershopId, a]));
-      const profMap = new Map(profAgg.map((p) => [p.barbershopId, p.total]));
+      const statsMap = new Map(perShopStats.map((st) => [st.shopId, st]));
+      const recentLogs = perShopLogs
+        .flat()
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .slice(0, 30);
 
       const rows = shops.map((s) => {
         const owner = userMap.get(s.ownerId);
-        const agg = apptMap.get(s.id);
+        const st = statsMap.get(s.id);
         return {
           id: s.id,
           name: s.name,
@@ -3118,16 +2315,16 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           createdAt: s.createdAt.toISOString(),
           isDemo: s.isDemo,
           isPublished: s.isPublished,
-          appointmentCount: agg?.total ?? 0,
-          professionalCount: profMap.get(s.id) ?? 0,
-          completedRevenueCents: agg?.completedRev ?? 0,
+          appointmentCount: st?.appointmentCount ?? 0,
+          professionalCount: st?.professionalCount ?? 0,
+          completedRevenueCents: st?.completedRevenueCents ?? 0,
         };
       });
 
       res.json({
         barbershops: rows,
         supportTickets: tickets.map((t) => ({ ...t, createdAt: t.createdAt.toISOString() })),
-        auditLogs: logs.map((l) => ({ ...l, createdAt: l.createdAt.toISOString() })),
+        auditLogs: recentLogs.map((l) => ({ ...l, createdAt: l.createdAt.toISOString() })),
       });
     } catch (err) {
       console.error('Superadmin overview failed:', err);
@@ -3137,34 +2334,36 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.get('/api/superadmin/barbershops/:id', requireSuperadmin, async (req, res) => {
     try {
+      const ctx = getDatabaseContext();
       const id = Number(req.params['id']);
       if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: 'ID inválido.' });
         return;
       }
-      const [shop] = await db.select().from(barbershops).where(eq(barbershops.id, id)).limit(1);
+      const shop = await ctx.barbershops.findById(id);
       if (!shop) {
         res.status(404).json({ error: 'Barbearia não encontrada.' });
         return;
       }
-      const [owner] = await db
-        .select({ name: users.name, email: users.email, emailVerified: users.emailVerified })
-        .from(users)
-        .where(eq(users.id, shop.ownerId))
-        .limit(1);
-      const payments = await db
-        .select()
-        .from(subscriptionPayments)
-        .where(eq(subscriptionPayments.barbershopId, shop.id))
-        .orderBy(desc(subscriptionPayments.createdAt))
-        .limit(12);
+      const [owner, allPayments] = await Promise.all([
+        ctx.users.findById(shop.ownerId),
+        ctx.subscriptions.listPaymentsByShop(shop.id),
+      ]);
+      const payments = [...allPayments]
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .slice(0, 12);
+
       res.json({
         barbershop: {
           ...shop,
+          sandboxLastResetAt: shop.sandboxLastResetAt ? shop.sandboxLastResetAt.toISOString() : null,
           subscriptionExpiresAt: shop.subscriptionExpiresAt.toISOString(),
           createdAt: shop.createdAt.toISOString(),
+          updatedAt: shop.updatedAt.toISOString(),
         },
-        owner,
+        owner: owner
+          ? { name: owner.name, email: owner.email, emailVerified: owner.emailVerified }
+          : null,
         payments: payments.map((p) => ({
           id: p.id,
           plan: p.plan,
@@ -3183,6 +2382,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
   app.patch('/api/superadmin/barbershops/:id', requireSuperadmin, async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const id = Number(req.params['id']);
       const schema = z.object({
         subscriptionStatus: z
@@ -3197,7 +2397,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         res.status(400).json({ error: 'Dados inválidos.' });
         return;
       }
-      const [shop] = await db.select().from(barbershops).where(eq(barbershops.id, id)).limit(1);
+      const shop = await ctx.barbershops.findById(id);
       if (!shop) {
         res.status(404).json({ error: 'Barbearia não encontrada.' });
         return;
@@ -3209,17 +2409,17 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
           )
         : shop.subscriptionExpiresAt;
 
-      const [updated] = await db
-        .update(barbershops)
-        .set({
-          subscriptionStatus: d.subscriptionStatus ?? shop.subscriptionStatus,
-          plan: d.plan ?? shop.plan,
-          isPublished: d.isPublished ?? shop.isPublished,
-          subscriptionExpiresAt: nextExpires,
-          updatedAt: new Date(),
-        })
-        .where(eq(barbershops.id, id))
-        .returning();
+      const updated = await ctx.barbershops.update(id, {
+        subscriptionStatus: d.subscriptionStatus ?? shop.subscriptionStatus,
+        plan: d.plan ?? shop.plan,
+        isPublished: d.isPublished ?? shop.isPublished,
+        subscriptionExpiresAt: nextExpires,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Barbearia não encontrada.' });
+        return;
+      }
 
       await recordAudit({
         barbershopId: shop.id,
@@ -3232,8 +2432,10 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
 
       res.json({
         ...updated,
+        sandboxLastResetAt: updated.sandboxLastResetAt ? updated.sandboxLastResetAt.toISOString() : null,
         subscriptionExpiresAt: updated.subscriptionExpiresAt.toISOString(),
         createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
       });
     } catch (err) {
       console.error('Superadmin update failed:', err);

@@ -1,13 +1,12 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { db } from '../db/index.ts';
-import { adminAccounts, authTokens, userSessions, users } from '../db/schema.ts';
 import { getEnvConfig } from '../config/env.ts';
 import { extractClientIp } from './rateLimit.ts';
 import { hashSensitiveToken } from '../utils/totp.ts';
 import { logStructured, type CorrelatedRequest } from '../lib/logger.ts';
+import { getDatabaseContext } from '../database/repositories/factory.ts';
+import type { AuthTokenEntity } from '../database/interfaces/repositories.ts';
 
 export const SESSION_COOKIE_NAME = 'korte_session';
 export const PRIMARY_ADMIN_EMAIL = (
@@ -156,7 +155,8 @@ export async function createPersistedSession(params: {
   const userAgent = params.req ? String(params.req.headers['user-agent'] || '').slice(0, 240) : '';
   const ipAddress = params.req ? extractClientIp(params.req) : '';
 
-  await db.insert(userSessions).values({
+  const ctx = getDatabaseContext();
+  await ctx.sessions.create({
     jti,
     userId: params.userId && params.userId > 0 ? params.userId : null,
     adminAccountId: params.adminAccountId && params.adminAccountId > 0 ? params.adminAccountId : null,
@@ -165,6 +165,8 @@ export async function createPersistedSession(params: {
     userAgent,
     ipAddress,
     expiresAt,
+    revokedAt: null,
+    revokeReason: null,
   });
 
   const token = signSessionToken(
@@ -185,10 +187,8 @@ export async function createPersistedSession(params: {
 
 export async function revokeSessionByJti(jti: string, reason = 'logout'): Promise<void> {
   if (!jti) return;
-  await db
-    .update(userSessions)
-    .set({ revokedAt: new Date(), revokeReason: reason.slice(0, 80) })
-    .where(and(eq(userSessions.jti, jti), isNull(userSessions.revokedAt)));
+  const ctx = getDatabaseContext();
+  await ctx.sessions.revokeByJti(jti, reason.slice(0, 80));
 }
 
 export async function revokeAllUserSessions(
@@ -196,58 +196,18 @@ export async function revokeAllUserSessions(
   reason = 'security_revocation',
   exceptJti?: string,
 ): Promise<number> {
-  const now = new Date();
-  await db
-    .update(users)
-    .set({ tokenVersion: sql`${users.tokenVersion} + 1` })
-    .where(eq(users.id, userId));
-
-  const conditions = [eq(userSessions.userId, userId), isNull(userSessions.revokedAt)];
-  if (exceptJti) {
-    conditions.push(ne(userSessions.jti, exceptJti));
-  }
-
-  const updated = await db
-    .update(userSessions)
-    .set({ revokedAt: now, revokeReason: reason.slice(0, 80) })
-    .where(and(...conditions))
-    .returning({ id: userSessions.id });
-
-  // If keeping current session alive, issue fresh tokenVersion match on that session row
-  if (exceptJti) {
-    const [freshUser] = await db
-      .select({ tokenVersion: users.tokenVersion })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-    if (freshUser) {
-      await db
-        .update(userSessions)
-        .set({ tokenVersion: freshUser.tokenVersion })
-        .where(eq(userSessions.jti, exceptJti));
-    }
-  }
-
-  return updated.length;
+  const ctx = getDatabaseContext();
+  await ctx.users.incrementTokenVersion(userId);
+  return ctx.sessions.revokeAllForUser(userId, reason.slice(0, 80), exceptJti);
 }
 
 export async function revokeAllAdminSessions(
   adminAccountId: number,
   reason = 'admin_revocation',
 ): Promise<number> {
-  const now = new Date();
-  await db
-    .update(adminAccounts)
-    .set({ tokenVersion: sql`${adminAccounts.tokenVersion} + 1`, updatedAt: now })
-    .where(eq(adminAccounts.id, adminAccountId));
-
-  const updated = await db
-    .update(userSessions)
-    .set({ revokedAt: now, revokeReason: reason.slice(0, 80) })
-    .where(and(eq(userSessions.adminAccountId, adminAccountId), isNull(userSessions.revokedAt)))
-    .returning({ id: userSessions.id });
-
-  return updated.length;
+  const ctx = getDatabaseContext();
+  await ctx.superadmin.incrementTokenVersion(adminAccountId);
+  return ctx.sessions.revokeAllForAdmin(adminAccountId, reason.slice(0, 80));
 }
 
 export async function issueHashedAuthToken(params: {
@@ -259,30 +219,16 @@ export async function issueHashedAuthToken(params: {
   maxAttempts?: number;
   metadata?: Record<string, unknown> | null;
 }): Promise<void> {
+  const ctx = getDatabaseContext();
   const tokenHash = hashSensitiveToken(params.rawToken);
-  const expiresAt = new Date(Date.now() + (params.ttlMinutes ?? 30) * 60 * 1000);
-
-  // Invalidate prior unused tokens for the same email & purpose
-  await db
-    .update(authTokens)
-    .set({ usedAt: new Date() })
-    .where(
-      and(
-        eq(authTokens.email, params.email.toLowerCase()),
-        eq(authTokens.purpose, params.purpose),
-        isNull(authTokens.usedAt),
-      ),
-    );
-
-  await db.insert(authTokens).values({
+  await ctx.authTokens.issue({
     userId: params.userId ?? null,
     email: params.email.toLowerCase(),
     purpose: params.purpose,
     tokenHash,
-    attempts: 0,
+    ttlMinutes: params.ttlMinutes ?? 30,
     maxAttempts: params.maxAttempts ?? 5,
     metadataJson: params.metadata ?? null,
-    expiresAt,
   });
 }
 
@@ -293,72 +239,15 @@ export async function verifyAndConsumeHashedAuthToken(params: {
 }): Promise<{
   valid: boolean;
   reason?: 'not_found' | 'expired' | 'already_used' | 'max_attempts';
-  record?: typeof authTokens.$inferSelect;
+  record?: AuthTokenEntity;
 }> {
-  const hash = hashSensitiveToken(params.rawToken);
-  const conditions = [eq(authTokens.tokenHash, hash), eq(authTokens.purpose, params.purpose)];
-  if (params.email) {
-    conditions.push(eq(authTokens.email, params.email.toLowerCase()));
-  }
-
-  const [tokenRow] = await db
-    .select()
-    .from(authTokens)
-    .where(and(...conditions))
-    .limit(1);
-
-  if (!tokenRow) {
-    // Increment attempt counter on latest unused token for this email+purpose if email was provided
-    if (params.email) {
-      const [latest] = await db
-        .select()
-        .from(authTokens)
-        .where(
-          and(
-            eq(authTokens.email, params.email.toLowerCase()),
-            eq(authTokens.purpose, params.purpose),
-            isNull(authTokens.usedAt),
-          ),
-        )
-        .limit(1);
-      if (latest) {
-        const nextAttempts = latest.attempts + 1;
-        await db
-          .update(authTokens)
-          .set({
-            attempts: nextAttempts,
-            usedAt: nextAttempts >= latest.maxAttempts ? new Date() : latest.usedAt,
-          })
-          .where(eq(authTokens.id, latest.id));
-        if (nextAttempts >= latest.maxAttempts) {
-          return { valid: false, reason: 'max_attempts' };
-        }
-      }
-    }
-    return { valid: false, reason: 'not_found' };
-  }
-
-  if (tokenRow.usedAt) {
-    return { valid: false, reason: 'already_used' };
-  }
-  if (tokenRow.expiresAt.getTime() < Date.now()) {
-    return { valid: false, reason: 'expired' };
-  }
-  if (tokenRow.attempts >= tokenRow.maxAttempts) {
-    return { valid: false, reason: 'max_attempts' };
-  }
-
-  const consumed = await db
-    .update(authTokens)
-    .set({ usedAt: new Date(), attempts: tokenRow.attempts + 1 })
-    .where(and(eq(authTokens.id, tokenRow.id), isNull(authTokens.usedAt)))
-    .returning();
-
-  if (consumed.length === 0) {
-    return { valid: false, reason: 'already_used' };
-  }
-
-  return { valid: true, record: consumed[0] };
+  const ctx = getDatabaseContext();
+  const tokenHash = hashSensitiveToken(params.rawToken);
+  return ctx.authTokens.verifyAndConsume({
+    email: params.email,
+    purpose: params.purpose,
+    tokenHash,
+  });
 }
 
 export async function hashPassword(password: string): Promise<string> {
@@ -444,21 +333,13 @@ function checkCsrfForCookieMutation(req: Request): boolean {
 
 async function touchSessionIfActive(jti: string | undefined): Promise<{ ok: boolean }> {
   if (!jti) return { ok: true };
-  const [sess] = await db
-    .select()
-    .from(userSessions)
-    .where(eq(userSessions.jti, jti))
-    .limit(1);
+  const ctx = getDatabaseContext();
+  const sess = await ctx.sessions.findByJti(jti);
   if (!sess || sess.revokedAt || sess.expiresAt.getTime() < Date.now()) {
     return { ok: false };
   }
-  // Throttled lastSeenAt update (every 60s)
   if (Date.now() - sess.lastSeenAt.getTime() > 60_000) {
-    void db
-      .update(userSessions)
-      .set({ lastSeenAt: new Date() })
-      .where(eq(userSessions.id, sess.id))
-      .catch(() => {});
+    void ctx.sessions.touchLastSeen(jti).catch(() => {});
   }
   return { ok: true };
 }
@@ -470,6 +351,7 @@ async function resolveUserFromToken(token: string): Promise<{
   activeShopId?: number;
   sessionJti?: string;
 } | null> {
+  const ctx = getDatabaseContext();
   if (token.startsWith('kt.')) {
     const payload = verifySessionToken(token);
     if (!payload) return null;
@@ -481,11 +363,7 @@ async function resolveUserFromToken(token: string): Promise<{
 
     if (payload.kind === 'superadmin') {
       if (payload.adminId && payload.adminId > 0) {
-        const [adminRow] = await db
-          .select()
-          .from(adminAccounts)
-          .where(eq(adminAccounts.id, payload.adminId))
-          .limit(1);
+        const adminRow = await ctx.superadmin.findById(payload.adminId);
         if (!adminRow || !adminRow.isActive) return null;
         if (adminRow.lockedUntil && adminRow.lockedUntil.getTime() > Date.now()) return null;
         if ((payload.ver ?? 1) !== adminRow.tokenVersion) return null;
@@ -530,7 +408,7 @@ async function resolveUserFromToken(token: string): Promise<{
       };
     }
 
-    const [row] = await db.select().from(users).where(eq(users.id, payload.sub)).limit(1);
+    const row = await ctx.users.findById(payload.sub);
     if (!row) return null;
     if (row.lockedUntil && row.lockedUntil.getTime() > Date.now()) return null;
     if ((payload.ver ?? 1) !== row.tokenVersion) return null;
@@ -560,51 +438,15 @@ async function resolveUserFromToken(token: string): Promise<{
     const displayName = decoded.name || email.split('@')[0] || 'Proprietário';
     const isAdmin = email === PRIMARY_ADMIN_EMAIL && decoded.email_verified !== false;
 
-    const [existingByEmail] = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, email))
-      .limit(1);
-
-    if (existingByEmail?.lockedUntil && existingByEmail.lockedUntil.getTime() > Date.now()) {
-      return null;
-    }
-
-    let row = existingByEmail;
-    if (existingByEmail) {
-      const [updated] = await db
-        .update(users)
-        .set({
-          uid: decoded.uid,
-          emailVerified: existingByEmail.emailVerified || Boolean(decoded.email_verified),
-          avatarUrl: decoded.picture ?? existingByEmail.avatarUrl,
-          role: isAdmin ? 'superadmin' : existingByEmail.role,
-        })
-        .where(eq(users.id, existingByEmail.id))
-        .returning();
-      row = updated;
-    } else {
-      const [inserted] = await db
-        .insert(users)
-        .values({
-          uid: decoded.uid,
-          email,
-          name: displayName,
-          emailVerified: Boolean(decoded.email_verified),
-          avatarUrl: decoded.picture ?? null,
-          role: isAdmin ? 'superadmin' : 'owner',
-        })
-        .onConflictDoUpdate({
-          target: users.uid,
-          set: {
-            email,
-            name: displayName,
-            emailVerified: Boolean(decoded.email_verified),
-          },
-        })
-        .returning();
-      row = inserted;
-    }
+    const row = await ctx.users.upsertFromFirebase({
+      uid: decoded.uid,
+      email,
+      name: displayName,
+      emailVerified: Boolean(decoded.email_verified),
+      avatarUrl: decoded.picture ?? null,
+      isAdmin,
+    });
+    if (!row) return null;
 
     return {
       user: {

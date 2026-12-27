@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, gt, gte, isNull, lte, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, ilike, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../../db/index.ts';
 import {
   adminAccounts,
   appointments,
   auditLogs,
+  authTokens,
   barbershops,
   cashMovements,
   cashRegisters,
+  clientActivityNotes,
+  clientCutPhotos,
+  clientErrorLogs,
   clients,
   commissionPayouts,
   commissionRules,
@@ -19,15 +23,19 @@ import {
   orderItems,
   orderPayments,
   orders,
+  platformConfig,
   products,
   professionals,
   services,
   stockMovements,
   subscriptionPayments,
+  supportTickets,
+  systemLogs,
   teamMembers,
   userSessions,
   users,
 } from '../../../db/schema.ts';
+import { DEFAULT_EXPENSE_CATEGORIES } from '../../../utils/erpFinance.ts';
 import type {
   Appointment,
   CashMovement,
@@ -49,8 +57,12 @@ import type {
   AdminAccountEntity,
   AppointmentEntity,
   AuditLogEntity,
+  AuthTokenEntity,
   BarbershopEntity,
+  ClientCutPhotoEntity,
   ClientEntity,
+  ClientErrorLogEntity,
+  ClientNoteEntity,
   CommissionPayoutEntity,
   CursorPage,
   DatabaseContext,
@@ -65,6 +77,8 @@ import type {
   SessionEntity,
   StockMovementEntity,
   SubscriptionPaymentEntity,
+  SupportTicketEntity,
+  SystemLogEntity,
   TeamMemberEntity,
   UserEntity,
 } from '../../interfaces/repositories.ts';
@@ -220,6 +234,58 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .returning();
         return row ? (row as unknown as UserEntity) : null;
       },
+      async upsertFromFirebase(input) {
+        const normEmail = input.email.trim().toLowerCase();
+        const [existingByEmail] = await db
+          .select()
+          .from(users)
+          .where(eq(users.email, normEmail))
+          .limit(1);
+        if (existingByEmail?.lockedUntil && existingByEmail.lockedUntil.getTime() > Date.now()) {
+          return null;
+        }
+        if (existingByEmail) {
+          const [updated] = await db
+            .update(users)
+            .set({
+              uid: input.uid,
+              emailVerified: existingByEmail.emailVerified || input.emailVerified,
+              avatarUrl: input.avatarUrl ?? existingByEmail.avatarUrl,
+              role: input.isAdmin ? 'superadmin' : existingByEmail.role,
+            })
+            .where(eq(users.id, existingByEmail.id))
+            .returning();
+          return updated ? (updated as unknown as UserEntity) : null;
+        }
+        const [inserted] = await db
+          .insert(users)
+          .values({
+            uid: input.uid,
+            email: normEmail,
+            name: input.name,
+            emailVerified: input.emailVerified,
+            avatarUrl: input.avatarUrl,
+            role: input.isAdmin ? 'superadmin' : 'owner',
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: {
+              email: normEmail,
+              name: input.name,
+              emailVerified: input.emailVerified,
+            },
+          })
+          .returning();
+        return inserted ? (inserted as unknown as UserEntity) : null;
+      },
+      async incrementTokenVersion(id) {
+        const [updated] = await db
+          .update(users)
+          .set({ tokenVersion: sql`${users.tokenVersion} + 1` })
+          .where(eq(users.id, id))
+          .returning({ tokenVersion: users.tokenVersion });
+        return updated?.tokenVersion ?? 1;
+      },
     },
 
     barbershops: {
@@ -244,6 +310,20 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .where(eq(barbershops.ownerId, ownerId))
           .orderBy(asc(barbershops.id));
         return rows.map((r) => ({ ...r, timezone: 'America/Sao_Paulo' }) as unknown as BarbershopEntity);
+      },
+      async findSandboxByParent(ownerId, parentShopId) {
+        const [row] = await db
+          .select()
+          .from(barbershops)
+          .where(
+            and(
+              eq(barbershops.ownerId, ownerId),
+              eq(barbershops.isSandbox, true),
+              eq(barbershops.sandboxParentShopId, parentShopId),
+            ),
+          )
+          .limit(1);
+        return row ? ({ ...row, timezone: 'America/Sao_Paulo' } as unknown as BarbershopEntity) : null;
       },
       async listAll(page?: PaginationInput) {
         const limit = Math.min(200, Math.max(1, page?.limit ?? 50));
@@ -347,6 +427,14 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .returning();
         return row as unknown as TeamMemberEntity;
       },
+      async update(barbershopId, id, patch) {
+        const [row] = await db
+          .update(teamMembers)
+          .set(patch as Partial<typeof teamMembers.$inferInsert>)
+          .where(and(eq(teamMembers.barbershopId, barbershopId), eq(teamMembers.id, id)))
+          .returning();
+        return row ? (row as unknown as TeamMemberEntity) : null;
+      },
       async deactivate(barbershopId, id) {
         const updated = await db
           .update(teamMembers)
@@ -405,6 +493,13 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .returning();
         return row ? (row as unknown as ClientEntity) : null;
       },
+      async remove(barbershopId, id) {
+        const deleted = await db
+          .delete(clients)
+          .where(and(eq(clients.barbershopId, barbershopId), eq(clients.id, id)))
+          .returning();
+        return deleted.length > 0;
+      },
     },
 
     professionals: {
@@ -443,6 +538,13 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .returning();
         return row ? (row as unknown as ProfessionalEntity) : null;
       },
+      async remove(barbershopId, id) {
+        const deleted = await db
+          .delete(professionals)
+          .where(and(eq(professionals.barbershopId, barbershopId), eq(professionals.id, id)))
+          .returning();
+        return deleted.length > 0;
+      },
     },
 
     appointments: {
@@ -462,11 +564,27 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .limit(limit + 1);
         return paginateRows(rows as unknown as AppointmentEntity[], limit);
       },
+      async listByClient(barbershopId, clientId) {
+        const rows = await db
+          .select()
+          .from(appointments)
+          .where(and(eq(appointments.barbershopId, barbershopId), eq(appointments.clientId, clientId)))
+          .orderBy(desc(appointments.date), desc(appointments.startMinutes));
+        return rows as unknown as AppointmentEntity[];
+      },
       async findById(barbershopId, id) {
         const [row] = await db
           .select()
           .from(appointments)
           .where(and(eq(appointments.barbershopId, barbershopId), eq(appointments.id, id)))
+          .limit(1);
+        return row ? (row as unknown as AppointmentEntity) : null;
+      },
+      async findByCode(barbershopId, code) {
+        const [row] = await db
+          .select()
+          .from(appointments)
+          .where(and(eq(appointments.barbershopId, barbershopId), eq(appointments.code, code)))
           .limit(1);
         return row ? (row as unknown as AppointmentEntity) : null;
       },
@@ -579,6 +697,13 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .where(and(eq(appointments.barbershopId, barbershopId), eq(appointments.id, id)))
           .returning();
         return updated ? (updated as unknown as AppointmentEntity) : null;
+      },
+      async remove(barbershopId, id) {
+        const deleted = await db
+          .delete(appointments)
+          .where(and(eq(appointments.barbershopId, barbershopId), eq(appointments.id, id)))
+          .returning();
+        return deleted.length > 0;
       },
     },
 
@@ -940,6 +1065,23 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .returning();
         return row as unknown as ExpenseCategoryEntity;
       },
+      async ensureDefaultCategories(barbershopId) {
+        const existing = await db
+          .select({ id: expenseCategories.id })
+          .from(expenseCategories)
+          .where(eq(expenseCategories.barbershopId, barbershopId))
+          .limit(1);
+        if (existing.length > 0) return;
+        await db.insert(expenseCategories).values(
+          DEFAULT_EXPENSE_CATEGORIES.map((c) => ({
+            barbershopId,
+            name: c.name,
+            type: c.type,
+            isDefault: true,
+            color: c.color,
+          })),
+        );
+      },
       async listEntries(barbershopId, kind) {
         const rows = await db
           .select()
@@ -958,6 +1100,22 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           status: e.status as FinancialEntry['status'],
           createdAt: e.createdAt.toISOString(),
         }));
+      },
+      async findEntryById(barbershopId, id) {
+        const [e] = await db
+          .select()
+          .from(financialEntries)
+          .where(and(eq(financialEntries.barbershopId, barbershopId), eq(financialEntries.id, id)))
+          .limit(1);
+        if (!e) return null;
+        return {
+          ...e,
+          kind: e.kind as FinancialEntry['kind'],
+          paymentMethod: (e.paymentMethod as FinancialEntry['paymentMethod']) ?? null,
+          recurrence: e.recurrence as FinancialEntry['recurrence'],
+          status: e.status as FinancialEntry['status'],
+          createdAt: e.createdAt.toISOString(),
+        };
       },
       async createEntry(barbershopId, input) {
         const [row] = await db
@@ -1019,12 +1177,28 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .orderBy(desc(giftCards.id));
         return rows as unknown as GiftCardEntity[];
       },
+      async findGiftCardByCode(barbershopId, code) {
+        const [row] = await db
+          .select()
+          .from(giftCards)
+          .where(and(eq(giftCards.barbershopId, barbershopId), eq(giftCards.code, code.trim().toUpperCase())))
+          .limit(1);
+        return row ? (row as unknown as GiftCardEntity) : null;
+      },
       async createGiftCard(barbershopId, input) {
         const [row] = await db
           .insert(giftCards)
           .values({ ...(input as unknown as typeof giftCards.$inferInsert), barbershopId })
           .returning();
         return row as unknown as GiftCardEntity;
+      },
+      async updateGiftCard(barbershopId, id, patch) {
+        const [row] = await db
+          .update(giftCards)
+          .set(patch as Partial<typeof giftCards.$inferInsert>)
+          .where(and(eq(giftCards.barbershopId, barbershopId), eq(giftCards.id, id)))
+          .returning();
+        return row ? (row as unknown as GiftCardEntity) : null;
       },
     },
 
@@ -1059,6 +1233,14 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .values(input as unknown as typeof subscriptionPayments.$inferInsert)
           .returning();
         return row as unknown as SubscriptionPaymentEntity;
+      },
+      async updatePayment(id, patch) {
+        const [row] = await db
+          .update(subscriptionPayments)
+          .set(patch as Partial<typeof subscriptionPayments.$inferInsert>)
+          .where(eq(subscriptionPayments.id, id))
+          .returning();
+        return row ? (row as unknown as SubscriptionPaymentEntity) : null;
       },
     },
 
@@ -1133,11 +1315,26 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .orderBy(desc(userSessions.createdAt));
         return rows as unknown as SessionEntity[];
       },
+      async listByUser(userId, limit = 15) {
+        const rows = await db
+          .select()
+          .from(userSessions)
+          .where(eq(userSessions.userId, userId))
+          .orderBy(desc(userSessions.lastSeenAt))
+          .limit(limit);
+        return rows as unknown as SessionEntity[];
+      },
+      async touchLastSeen(jti) {
+        await db
+          .update(userSessions)
+          .set({ lastSeenAt: new Date() })
+          .where(eq(userSessions.jti, jti));
+      },
       async revokeByJti(jti, reason) {
         await db
           .update(userSessions)
           .set({ revokedAt: new Date(), revokeReason: reason })
-          .where(eq(userSessions.jti, jti));
+          .where(and(eq(userSessions.jti, jti), isNull(userSessions.revokedAt)));
       },
       async revokeAllForUser(userId, reason, exceptJti) {
         const conds = [eq(userSessions.userId, userId), isNull(userSessions.revokedAt)];
@@ -1193,6 +1390,319 @@ export function createPostgresDatabaseContext(): DatabaseContext {
           .where(eq(adminAccounts.id, id))
           .returning();
         return row ? (row as unknown as AdminAccountEntity) : null;
+      },
+      async incrementTokenVersion(id) {
+        const [row] = await db
+          .update(adminAccounts)
+          .set({ tokenVersion: sql`${adminAccounts.tokenVersion} + 1`, updatedAt: new Date() })
+          .where(eq(adminAccounts.id, id))
+          .returning({ tokenVersion: adminAccounts.tokenVersion });
+        return row?.tokenVersion ?? 1;
+      },
+    },
+
+    authTokens: {
+      async issue(params) {
+        const normEmail = params.email.trim().toLowerCase();
+        const expiresAt = new Date(Date.now() + params.ttlMinutes * 60 * 1000);
+        await db
+          .update(authTokens)
+          .set({ usedAt: new Date() })
+          .where(
+            and(
+              eq(authTokens.email, normEmail),
+              eq(authTokens.purpose, params.purpose),
+              isNull(authTokens.usedAt),
+            ),
+          );
+        const [row] = await db
+          .insert(authTokens)
+          .values({
+            userId: params.userId ?? null,
+            email: normEmail,
+            purpose: params.purpose,
+            tokenHash: params.tokenHash,
+            attempts: 0,
+            maxAttempts: params.maxAttempts,
+            metadataJson: params.metadataJson ?? null,
+            expiresAt,
+          })
+          .returning();
+        return row as unknown as AuthTokenEntity;
+      },
+      async verifyAndConsume(params) {
+        const conds = [
+          eq(authTokens.tokenHash, params.tokenHash),
+          eq(authTokens.purpose, params.purpose),
+        ];
+        if (params.email) conds.push(eq(authTokens.email, params.email.trim().toLowerCase()));
+        const [tokenRow] = await db
+          .select()
+          .from(authTokens)
+          .where(and(...conds))
+          .limit(1);
+
+        if (!tokenRow) {
+          if (params.email) {
+            const [latest] = await db
+              .select()
+              .from(authTokens)
+              .where(
+                and(
+                  eq(authTokens.email, params.email.trim().toLowerCase()),
+                  eq(authTokens.purpose, params.purpose),
+                  isNull(authTokens.usedAt),
+                ),
+              )
+              .limit(1);
+            if (latest) {
+              const nextAttempts = latest.attempts + 1;
+              await db
+                .update(authTokens)
+                .set({
+                  attempts: nextAttempts,
+                  usedAt: nextAttempts >= latest.maxAttempts ? new Date() : latest.usedAt,
+                })
+                .where(eq(authTokens.id, latest.id));
+              if (nextAttempts >= latest.maxAttempts) {
+                return { valid: false, reason: 'max_attempts' };
+              }
+            }
+          }
+          return { valid: false, reason: 'not_found' };
+        }
+        if (tokenRow.usedAt) return { valid: false, reason: 'already_used' };
+        if (tokenRow.expiresAt.getTime() < Date.now()) return { valid: false, reason: 'expired' };
+        if (tokenRow.attempts >= tokenRow.maxAttempts) return { valid: false, reason: 'max_attempts' };
+
+        const consumed = await db
+          .update(authTokens)
+          .set({ usedAt: new Date(), attempts: tokenRow.attempts + 1 })
+          .where(and(eq(authTokens.id, tokenRow.id), isNull(authTokens.usedAt)))
+          .returning();
+        if (consumed.length === 0) return { valid: false, reason: 'already_used' };
+        return { valid: true, record: consumed[0] as unknown as AuthTokenEntity };
+      },
+    },
+
+    crm: {
+      async listNotes(barbershopId, clientId) {
+        const rows = await db
+          .select()
+          .from(clientActivityNotes)
+          .where(
+            and(
+              eq(clientActivityNotes.barbershopId, barbershopId),
+              eq(clientActivityNotes.clientId, clientId),
+            ),
+          )
+          .orderBy(desc(clientActivityNotes.createdAt));
+        return rows as unknown as ClientNoteEntity[];
+      },
+      async addNote(input) {
+        const [row] = await db
+          .insert(clientActivityNotes)
+          .values(input as unknown as typeof clientActivityNotes.$inferInsert)
+          .returning();
+        return row as unknown as ClientNoteEntity;
+      },
+      async listCutPhotos(barbershopId, clientId) {
+        const rows = await db
+          .select()
+          .from(clientCutPhotos)
+          .where(
+            and(
+              eq(clientCutPhotos.barbershopId, barbershopId),
+              eq(clientCutPhotos.clientId, clientId),
+            ),
+          )
+          .orderBy(desc(clientCutPhotos.createdAt));
+        return rows as unknown as ClientCutPhotoEntity[];
+      },
+      async findCutPhoto(barbershopId, photoId) {
+        const [row] = await db
+          .select()
+          .from(clientCutPhotos)
+          .where(
+            and(
+              eq(clientCutPhotos.barbershopId, barbershopId),
+              eq(clientCutPhotos.id, photoId),
+            ),
+          )
+          .limit(1);
+        return row ? (row as unknown as ClientCutPhotoEntity) : null;
+      },
+      async addCutPhoto(input) {
+        const [row] = await db
+          .insert(clientCutPhotos)
+          .values(input as unknown as typeof clientCutPhotos.$inferInsert)
+          .returning();
+        return row as unknown as ClientCutPhotoEntity;
+      },
+      async deleteCutPhoto(barbershopId, photoId) {
+        const deleted = await db
+          .delete(clientCutPhotos)
+          .where(
+            and(
+              eq(clientCutPhotos.barbershopId, barbershopId),
+              eq(clientCutPhotos.id, photoId),
+            ),
+          )
+          .returning();
+        return deleted.length > 0;
+      },
+    },
+
+    support: {
+      async createTicket(input) {
+        const [row] = await db
+          .insert(supportTickets)
+          .values(input as unknown as typeof supportTickets.$inferInsert)
+          .returning();
+        return row as unknown as SupportTicketEntity;
+      },
+      async listTickets(limit = 50) {
+        const rows = await db
+          .select()
+          .from(supportTickets)
+          .orderBy(desc(supportTickets.createdAt))
+          .limit(limit);
+        return rows as unknown as SupportTicketEntity[];
+      },
+    },
+
+    platformConfig: {
+      async getValue(key) {
+        const [row] = await db
+          .select()
+          .from(platformConfig)
+          .where(eq(platformConfig.key, key))
+          .limit(1);
+        return row?.value ?? null;
+      },
+      async setValue(key, value) {
+        const now = new Date();
+        const [row] = await db
+          .insert(platformConfig)
+          .values({ key, value, updatedAt: now })
+          .onConflictDoUpdate({
+            target: platformConfig.key,
+            set: { value, updatedAt: now },
+          })
+          .returning();
+        return row;
+      },
+    },
+
+    telemetry: {
+      async recordSystemLog(input) {
+        const [row] = await db
+          .insert(systemLogs)
+          .values(input as unknown as typeof systemLogs.$inferInsert)
+          .returning();
+        return row as unknown as SystemLogEntity;
+      },
+      async listSystemLogs(filters) {
+        const conds = [];
+        if (filters.level && ['info', 'warn', 'error', 'critical'].includes(filters.level)) {
+          conds.push(eq(systemLogs.level, filters.level));
+        }
+        if (filters.category) {
+          conds.push(eq(systemLogs.category, filters.category));
+        }
+        if (filters.search) {
+          const pattern = `%${filters.search}%`;
+          conds.push(
+            or(
+              ilike(systemLogs.message, pattern),
+              ilike(systemLogs.route, pattern),
+              ilike(systemLogs.correlationId, pattern),
+            )!,
+          );
+        }
+        const whereClause = conds.length > 0 ? and(...conds) : undefined;
+        const offset = (filters.page - 1) * filters.pageSize;
+        const [items, totalRows] = await Promise.all([
+          db
+            .select()
+            .from(systemLogs)
+            .where(whereClause)
+            .orderBy(desc(systemLogs.createdAt))
+            .limit(filters.pageSize)
+            .offset(offset),
+          db
+            .select({ count: sql<number>`count(*)::int` })
+            .from(systemLogs)
+            .where(whereClause),
+        ]);
+        return {
+          items: items as unknown as SystemLogEntity[],
+          total: totalRows[0]?.count ?? 0,
+        };
+      },
+      async listRecentAlerts(sinceDate, limit = 25) {
+        const rows = await db
+          .select()
+          .from(systemLogs)
+          .where(
+            and(
+              gte(systemLogs.createdAt, sinceDate),
+              or(eq(systemLogs.level, 'error'), eq(systemLogs.level, 'critical'))!,
+            ),
+          )
+          .orderBy(desc(systemLogs.createdAt))
+          .limit(limit);
+        return rows as unknown as SystemLogEntity[];
+      },
+      async recordClientError(input) {
+        const [row] = await db
+          .insert(clientErrorLogs)
+          .values(input as unknown as typeof clientErrorLogs.$inferInsert)
+          .returning();
+        return row as unknown as ClientErrorLogEntity;
+      },
+      async listClientErrors(limit = 50) {
+        const rows = await db
+          .select()
+          .from(clientErrorLogs)
+          .orderBy(desc(clientErrorLogs.createdAt))
+          .limit(limit);
+        return rows as unknown as ClientErrorLogEntity[];
+      },
+      async getHealthMetrics24h() {
+        const oneDayAgo = new Date(Date.now() - 24 * 3600_000);
+        const oneHourAgo = new Date(Date.now() - 3600_000);
+        const [sysErr, cliErr, critHour, activeSess, shopsTotal] = await Promise.all([
+          db
+            .select({ count: sql<number>`count(*)::int` })
+            .from(systemLogs)
+            .where(
+              and(
+                gte(systemLogs.createdAt, oneDayAgo),
+                or(eq(systemLogs.level, 'error'), eq(systemLogs.level, 'critical'))!,
+              ),
+            ),
+          db
+            .select({ count: sql<number>`count(*)::int` })
+            .from(clientErrorLogs)
+            .where(gte(clientErrorLogs.createdAt, oneDayAgo)),
+          db
+            .select({ count: sql<number>`count(*)::int` })
+            .from(systemLogs)
+            .where(and(gte(systemLogs.createdAt, oneHourAgo), eq(systemLogs.level, 'critical'))),
+          db
+            .select({ count: sql<number>`count(*)::int` })
+            .from(userSessions)
+            .where(and(isNull(userSessions.revokedAt), gt(userSessions.expiresAt, new Date()))),
+          db.select({ count: sql<number>`count(*)::int` }).from(barbershops),
+        ]);
+        return {
+          systemErrors24h: sysErr[0]?.count ?? 0,
+          clientErrors24h: cliErr[0]?.count ?? 0,
+          criticalLastHour: critHour[0]?.count ?? 0,
+          activeSessions: activeSess[0]?.count ?? 0,
+          totalBarbershops: shopsTotal[0]?.count ?? 0,
+        };
       },
     },
   };

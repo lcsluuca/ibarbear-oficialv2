@@ -847,7 +847,7 @@ export function AdminWorkspace({
                       {user.email}
                     </p>
                     <p className="mt-1 font-mono text-[10px] uppercase tracking-wider text-[#6842FF] dark:text-[#B5A0FF]">
-                      iBarbear Studio 4.0.0-beta.1
+                      iBarbear Studio 4.0.0-beta.5
                     </p>
                   </div>
                   <div className="p-1.5 space-y-0.5 text-sm">

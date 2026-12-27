@@ -210,7 +210,10 @@ export async function checkRateLimit(
         policy.windowSeconds,
         blockSeconds,
       );
-    } catch {
+    } catch (err) {
+      console.warn(
+        `[rateLimit] Firestore rate-limit fallback para memória (${bucketKey}): ${err instanceof Error ? err.message : 'erro'}`,
+      );
       return consumeMemoryRateLimit(bucketKey, policy.maxHits, policy.windowSeconds, blockSeconds);
     }
   }

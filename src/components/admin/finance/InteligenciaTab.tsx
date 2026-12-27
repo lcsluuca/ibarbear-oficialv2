@@ -52,7 +52,7 @@ export function InteligenciaTab({ onNavigateSection, onToast }: InteligenciaTabP
             <BrainCircuit className="h-5 w-5" />
           </span>
           <div>
-            <h2 className="font-display text-lg font-bold">Inteligência Verificável (iBarbear Studio 4.0.0-beta.1)</h2>
+            <h2 className="font-display text-lg font-bold">Inteligência Verificável (iBarbear Studio 4.0.0-beta.5)</h2>
             <p className="text-xs text-[#646675] dark:text-[#9C9FB0]">
               Análise 100% determinística: todo insight exibe fórmula, período, quantidade de registros-fonte, IDs de evidência e nível de confiança. Nunca inventa projeções sem histórico mínimo.
             </p>

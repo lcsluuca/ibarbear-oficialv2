@@ -7,19 +7,26 @@ import type {
   OrderRecord,
   FinancialEntry,
 } from '../../../types/index.ts';
+import { DEFAULT_EXPENSE_CATEGORIES } from '../../../utils/erpFinance.ts';
 import type {
   AdminAccountEntity,
   AppointmentEntity,
   AppointmentRepository,
   AuditLogEntity,
   AuditRepository,
+  AuthTokenEntity,
+  AuthTokenRepository,
   BarbershopEntity,
   BarbershopRepository,
   CashRegisterRepository,
+  ClientCutPhotoEntity,
   ClientEntity,
+  ClientErrorLogEntity,
+  ClientNoteEntity,
   ClientRepository,
   CommissionPayoutEntity,
   CommissionRepository,
+  CrmRepository,
   CursorPage,
   DatabaseContext,
   ExpenseCategoryEntity,
@@ -32,6 +39,7 @@ import type {
   OrderRepository,
   PaginationInput,
   PaymentRepository,
+  PlatformConfigRepository,
   ProductEntity,
   ProductRepository,
   ProfessionalEntity,
@@ -44,8 +52,12 @@ import type {
   SubscriptionPaymentEntity,
   SubscriptionRepository,
   SuperAdminRepository,
+  SupportRepository,
+  SupportTicketEntity,
+  SystemLogEntity,
   TeamMemberEntity,
   TeamRepository,
+  TelemetryRepository,
   UserEntity,
   UserRepository,
 } from '../../interfaces/repositories.ts';
@@ -186,6 +198,54 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       await ref.update(merged);
       return mapUser(String(id), merged);
     },
+    async upsertFromFirebase(input) {
+      const normEmail = input.email.trim().toLowerCase();
+      const byEmail = await users.findByEmail(normEmail);
+      if (byEmail?.lockedUntil && byEmail.lockedUntil.getTime() > Date.now()) {
+        return null;
+      }
+      if (byEmail) {
+        return users.update(byEmail.id, {
+          uid: input.uid,
+          emailVerified: byEmail.emailVerified || input.emailVerified,
+          avatarUrl: input.avatarUrl ?? byEmail.avatarUrl,
+          role: input.isAdmin ? 'superadmin' : byEmail.role,
+        });
+      }
+      const byUid = await users.findByUid(input.uid);
+      if (byUid) {
+        return users.update(byUid.id, {
+          email: normEmail,
+          name: input.name,
+          emailVerified: byUid.emailVerified || input.emailVerified,
+          avatarUrl: input.avatarUrl ?? byUid.avatarUrl,
+          role: input.isAdmin ? 'superadmin' : byUid.role,
+        });
+      }
+      return users.create({
+        uid: input.uid,
+        email: normEmail,
+        name: input.name,
+        passwordHash: null,
+        emailVerified: input.emailVerified,
+        role: input.isAdmin ? 'superadmin' : 'owner',
+        avatarUrl: input.avatarUrl,
+        tokenVersion: 1,
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        passwordChangedAt: null,
+      });
+    },
+    async incrementTokenVersion(id) {
+      return driver.runTransaction(async (tx) => {
+        const ref = driver.doc(`users/${id}`);
+        const snap = await tx.get(ref);
+        if (!snap.exists) return 1;
+        const nextVer = Number(snap.data()!['tokenVersion'] ?? 1) + 1;
+        tx.update(ref, { tokenVersion: nextVer });
+        return nextVer;
+      }, 'users.incrementTokenVersion');
+    },
   };
 
   const barbershops: BarbershopRepository = {
@@ -205,7 +265,13 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
     },
     async findByOwner(ownerId) {
       const q = await driver.collection('barbershops').where('ownerId', '==', ownerId).get();
-      return q.docs.map((d) => mapBarbershop(d.id, d.data()!));
+      return q.docs.map((d) => mapBarbershop(d.id, d.data()!)).sort((a, b) => a.id - b.id);
+    },
+    async findSandboxByParent(ownerId, parentShopId) {
+      const owned = await barbershops.findByOwner(ownerId);
+      return (
+        owned.find((s) => s.isSandbox && s.sandboxParentShopId === parentShopId) ?? null
+      );
     },
     async listAll(page) {
       const q = await driver.collection('barbershops').orderBy('id', 'desc').get();
@@ -282,6 +348,15 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
         return entity;
       }, 'team.create');
     },
+    async update(barbershopId, id, patch) {
+      const ref = driver.doc(`barbershops/${barbershopId}/teamMembers/${id}`);
+      const snap = await ref.get();
+      if (!snap.exists) return null;
+      assertTenantOwnership(barbershopId, Number(snap.data()!['barbershopId']), 'teamMember');
+      const merged = stripUndefinedFields({ ...snap.data()!, ...patch });
+      await ref.update(merged);
+      return mapTeamMember(snap.id, barbershopId, merged);
+    },
     async deactivate(barbershopId, id) {
       const ref = driver.doc(`barbershops/${barbershopId}/teamMembers/${id}`);
       const snap = await ref.get();
@@ -322,7 +397,7 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       assertIntegerCents(input.creditBalanceCents, 'creditBalanceCents');
       return driver.runTransaction(async (tx) => {
         const phoneScope = `client_phone:${input.barbershopId}`;
-        if (input.normalizedPhone) {
+        if (input.normalizedPhone && !input.sharedPhoneFlag) {
           const phoneRef = driver.doc(uniqueDocPath(phoneScope, input.normalizedPhone));
           const seqRef = driver.doc(COUNTERS_DOC_PATH);
           const [phoneSnap, seqSnap] = await tx.getAll(phoneRef, seqRef);
@@ -374,6 +449,31 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       await ref.update(next);
       return mapClient(String(id), barbershopId, next);
     },
+    async remove(barbershopId, id) {
+      const ref = driver.doc(`barbershops/${barbershopId}/clients/${id}`);
+      const snap = await ref.get();
+      if (!snap.exists) return false;
+      const data = snap.data()!;
+      assertTenantOwnership(barbershopId, Number(data['barbershopId']), 'cliente');
+      const normPhone = String(data['normalizedPhone'] || '');
+      const notesSnap = await driver
+        .collection(`barbershops/${barbershopId}/clientNotes`)
+        .where('clientId', '==', id)
+        .get();
+      const photosSnap = await driver
+        .collection(`barbershops/${barbershopId}/cutPhotos`)
+        .where('clientId', '==', id)
+        .get();
+      const batch = driver.batch();
+      batch.delete(ref);
+      for (const n of notesSnap.docs) batch.delete(driver.doc(`barbershops/${barbershopId}/clientNotes/${n.id}`));
+      for (const p of photosSnap.docs) batch.delete(driver.doc(`barbershops/${barbershopId}/cutPhotos/${p.id}`));
+      if (normPhone) {
+        batch.delete(driver.doc(uniqueDocPath(`client_phone:${barbershopId}`, normPhone)));
+      }
+      await batch.commit();
+      return true;
+    },
   };
 
   const professionals: ProfessionalRepository = {
@@ -419,6 +519,14 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       await ref.update(next);
       return mapProfessional(String(id), barbershopId, next);
     },
+    async remove(barbershopId, id) {
+      const ref = driver.doc(`barbershops/${barbershopId}/professionals/${id}`);
+      const snap = await ref.get();
+      if (!snap.exists) return false;
+      assertTenantOwnership(barbershopId, Number(snap.data()!['barbershopId']), 'profissional');
+      await ref.delete();
+      return true;
+    },
   };
 
   const appointments: AppointmentRepository = {
@@ -433,12 +541,30 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       if (filters?.endDate) list = list.filter((a) => a.date <= filters.endDate!);
       return applyPagination(list, { limit: filters?.limit, cursor: filters?.cursor });
     },
+    async listByClient(barbershopId, clientId) {
+      const q = await driver
+        .collection(`barbershops/${barbershopId}/appointments`)
+        .where('clientId', '==', clientId)
+        .get();
+      return q.docs
+        .map((d) => mapAppointment(d.id, barbershopId, d.data()!))
+        .sort((a, b) => (a.date === b.date ? b.startMinutes - a.startMinutes : b.date.localeCompare(a.date)));
+    },
     async findById(barbershopId, id) {
       const snap = await driver.doc(`barbershops/${barbershopId}/appointments/${id}`).get();
       if (!snap.exists) return null;
       const mapped = mapAppointment(snap.id, barbershopId, snap.data()!);
       assertTenantOwnership(barbershopId, mapped.barbershopId, 'agendamento');
       return mapped;
+    },
+    async findByCode(barbershopId, code) {
+      const q = await driver
+        .collection(`barbershops/${barbershopId}/appointments`)
+        .where('code', '==', code)
+        .limit(1)
+        .get();
+      if (q.empty) return null;
+      return mapAppointment(q.docs[0].id, barbershopId, q.docs[0].data()!);
     },
     async createAtomic(params) {
       assertIntegerCents(params.payload.priceCentsSnapshot, 'priceCentsSnapshot');
@@ -645,6 +771,38 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
         tx.update(ref, merged);
         return mapAppointment(snap.id, barbershopId, merged);
       }, 'appointments.updateStatus');
+    },
+    async remove(barbershopId, id) {
+      return driver.runTransaction(async (tx) => {
+        const ref = driver.doc(`barbershops/${barbershopId}/appointments/${id}`);
+        const snap = await tx.get(ref);
+        if (!snap.exists) return false;
+        const current = mapAppointment(snap.id, barbershopId, snap.data()!);
+        assertTenantOwnership(barbershopId, current.barbershopId, 'agendamento');
+        const slotRef = driver.doc(
+          `barbershops/${barbershopId}/slotReservations/${current.professionalId}_${current.date}`,
+        );
+        const slotSnap = await tx.get(slotRef);
+        if (slotSnap.exists) {
+          const prevSlots = Array.isArray(slotSnap.data()?.['slots'])
+            ? (slotSnap.data()!['slots'] as Array<{
+                appointmentId: number;
+                startMinutes: number;
+                endMinutes: number;
+              }>)
+            : [];
+          tx.set(
+            slotRef,
+            {
+              slots: prevSlots.filter((s) => s.appointmentId !== current.id),
+              updatedAt: new Date(),
+            },
+            { merge: true },
+          );
+        }
+        tx.delete(ref);
+        return true;
+      }, 'appointments.remove');
     },
   };
 
@@ -972,12 +1130,53 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
         return entity;
       }, 'financial.createCategory');
     },
+    async ensureDefaultCategories(barbershopId) {
+      const existing = await driver
+        .collection(`barbershops/${barbershopId}/expenseCategories`)
+        .limit(1)
+        .get();
+      if (!existing.empty) return;
+      await driver.runTransaction(async (tx) => {
+        const seqRef = driver.doc(COUNTERS_DOC_PATH);
+        const seqSnap = await tx.get(seqRef);
+        const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+        let nextId = Number(seqData['expenseCategories'] ?? 0);
+        const now = new Date();
+        for (const cat of DEFAULT_EXPENSE_CATEGORIES) {
+          nextId += 1;
+          const entity: ExpenseCategoryEntity = {
+            id: nextId,
+            legacyId: nextId,
+            barbershopId,
+            name: cat.name,
+            type: cat.type,
+            isDefault: true,
+            color: cat.color,
+            createdAt: now,
+          };
+          tx.create(
+            driver.doc(`barbershops/${barbershopId}/expenseCategories/${nextId}`),
+            stripUndefinedFields({ ...entity }),
+          );
+        }
+        tx.set(seqRef, { ...seqData, expenseCategories: nextId, updatedAt: now }, { merge: true });
+      }, 'financial.ensureDefaultCategories');
+    },
     async listEntries(barbershopId, kind) {
       const col = driver.collection(`barbershops/${barbershopId}/financialEntries`);
       const q = kind
-        ? await col.where('kind', '==', kind).orderBy('id', 'desc').get()
-        : await col.orderBy('id', 'desc').get();
-      return q.docs.map((d) => mapFinancialEntry(d.id, barbershopId, d.data()!));
+        ? await col.where('kind', '==', kind).get()
+        : await col.get();
+      return q.docs
+        .map((d) => mapFinancialEntry(d.id, barbershopId, d.data()!))
+        .sort((a, b) => b.id - a.id);
+    },
+    async findEntryById(barbershopId, id) {
+      const snap = await driver.doc(`barbershops/${barbershopId}/financialEntries/${id}`).get();
+      if (!snap.exists) return null;
+      const mapped = mapFinancialEntry(snap.id, barbershopId, snap.data()!);
+      assertTenantOwnership(barbershopId, mapped.barbershopId, 'lançamento financeiro');
+      return mapped;
     },
     async createEntry(barbershopId, input) {
       assertIntegerCents(input.amountCents, 'amountCents');
@@ -1047,6 +1246,16 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
         .get();
       return q.docs.map((d) => mapGiftCard(d.id, barbershopId, d.data()!));
     },
+    async findGiftCardByCode(barbershopId, code) {
+      const norm = code.trim().toUpperCase();
+      const q = await driver
+        .collection(`barbershops/${barbershopId}/giftCards`)
+        .where('code', '==', norm)
+        .limit(1)
+        .get();
+      if (q.empty) return null;
+      return mapGiftCard(q.docs[0].id, barbershopId, q.docs[0].data()!);
+    },
     async createGiftCard(barbershopId, input) {
       assertIntegerCents(input.initialCents, 'initialCents');
       assertIntegerCents(input.balanceCents, 'balanceCents');
@@ -1072,6 +1281,16 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
         tx.create(driver.doc(docPath), stripUndefinedFields({ ...entity }));
         return entity;
       }, 'financial.createGiftCard');
+    },
+    async updateGiftCard(barbershopId, id, patch) {
+      if (patch.balanceCents !== undefined) assertIntegerCents(patch.balanceCents, 'balanceCents');
+      const ref = driver.doc(`barbershops/${barbershopId}/giftCards/${id}`);
+      const snap = await ref.get();
+      if (!snap.exists) return null;
+      assertTenantOwnership(barbershopId, Number(snap.data()!['barbershopId']), 'vale-presente');
+      const merged = stripUndefinedFields({ ...snap.data()!, ...patch });
+      await ref.update(merged);
+      return mapGiftCard(String(id), barbershopId, merged);
     },
   };
 
@@ -1126,6 +1345,14 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
         tx.create(driver.doc(docPath), stripUndefinedFields({ ...entity }));
         return entity;
       }, 'subscriptions.createPaymentIntent');
+    },
+    async updatePayment(id, patch) {
+      const ref = driver.doc(`subscriptionPayments/${id}`);
+      const snap = await ref.get();
+      if (!snap.exists) return null;
+      const merged = stripUndefinedFields({ ...snap.data()!, ...patch });
+      await ref.update(merged);
+      return mapSubscriptionPayment(String(id), merged);
     },
   };
 
@@ -1195,11 +1422,27 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       const q = await driver
         .collection('sessions')
         .where('userId', '==', userId)
-        .where('revokedAt', '==', null)
         .get();
       return q.docs
         .map((d) => mapSession(d.id, d.data()!))
-        .filter((s) => s.expiresAt.getTime() > now);
+        .filter((s) => !s.revokedAt && s.expiresAt.getTime() > now)
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    },
+    async listByUser(userId, limit = 15) {
+      const q = await driver
+        .collection('sessions')
+        .where('userId', '==', userId)
+        .get();
+      return q.docs
+        .map((d) => mapSession(d.id, d.data()!))
+        .sort((a, b) => b.lastSeenAt.getTime() - a.lastSeenAt.getTime())
+        .slice(0, limit);
+    },
+    async touchLastSeen(jti) {
+      const ref = driver.doc(`sessions/${jti}`);
+      const snap = await ref.get();
+      if (!snap.exists) return;
+      await ref.update({ lastSeenAt: new Date() });
     },
     async revokeByJti(jti, reason) {
       const ref = driver.doc(`sessions/${jti}`);
@@ -1295,10 +1538,345 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
       await ref.update(merged);
       return mapAdminAccount(String(id), merged);
     },
+    async incrementTokenVersion(id) {
+      return driver.runTransaction(async (tx) => {
+        const ref = driver.doc(`platformAdmins/${id}`);
+        const snap = await tx.get(ref);
+        if (!snap.exists) return 1;
+        const nextVer = Number(snap.data()!['tokenVersion'] ?? 1) + 1;
+        tx.update(ref, { tokenVersion: nextVer, updatedAt: new Date() });
+        return nextVer;
+      }, 'superadmin.incrementTokenVersion');
+    },
+  };
+
+  const authTokens: AuthTokenRepository = {
+    async issue(params) {
+      const normEmail = params.email.trim().toLowerCase();
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + params.ttlMinutes * 60 * 1000);
+      const existingQ = await driver
+        .collection('authTokens')
+        .where('email', '==', normEmail)
+        .get();
+      return driver.runTransaction(async (tx) => {
+        const nextId = await nextSequence(tx, driver, 'authTokens');
+        for (const doc of existingQ.docs) {
+          const d = doc.data()!;
+          if (d['purpose'] === params.purpose && !d['usedAt']) {
+            tx.update(driver.doc(`authTokens/${doc.id}`), { usedAt: now });
+          }
+        }
+        const entity: AuthTokenEntity = {
+          id: nextId,
+          legacyId: nextId,
+          userId: params.userId ?? null,
+          email: normEmail,
+          purpose: params.purpose,
+          tokenHash: params.tokenHash,
+          attempts: 0,
+          maxAttempts: params.maxAttempts,
+          metadataJson: params.metadataJson ?? null,
+          expiresAt,
+          usedAt: null,
+          createdAt: now,
+        };
+        tx.create(
+          driver.doc(`authTokens/${params.tokenHash}`),
+          stripUndefinedFields({ ...entity }),
+        );
+        return entity;
+      }, 'authTokens.issue');
+    },
+    async verifyAndConsume(params) {
+      const tokenRef = driver.doc(`authTokens/${params.tokenHash}`);
+      const snap = await tokenRef.get();
+      if (!snap.exists) {
+        if (params.email) {
+          const q = await driver
+            .collection('authTokens')
+            .where('email', '==', params.email.trim().toLowerCase())
+            .get();
+          const unused = q.docs
+            .map((d) => mapAuthToken(d.id, d.data()!))
+            .filter((t) => t.purpose === params.purpose && !t.usedAt)
+            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+          if (unused) {
+            const nextAttempts = unused.attempts + 1;
+            await driver.doc(`authTokens/${unused.tokenHash}`).update({
+              attempts: nextAttempts,
+              ...(nextAttempts >= unused.maxAttempts ? { usedAt: new Date() } : {}),
+            });
+            if (nextAttempts >= unused.maxAttempts) {
+              return { valid: false, reason: 'max_attempts' };
+            }
+          }
+        }
+        return { valid: false, reason: 'not_found' };
+      }
+
+      const record = mapAuthToken(snap.id, snap.data()!);
+      if (record.purpose !== params.purpose) return { valid: false, reason: 'not_found' };
+      if (params.email && record.email !== params.email.trim().toLowerCase()) {
+        return { valid: false, reason: 'not_found' };
+      }
+      if (record.usedAt) return { valid: false, reason: 'already_used' };
+      if (record.expiresAt.getTime() < Date.now()) return { valid: false, reason: 'expired' };
+      if (record.attempts >= record.maxAttempts) return { valid: false, reason: 'max_attempts' };
+
+      return driver.runTransaction(async (tx) => {
+        const fresh = await tx.get(tokenRef);
+        if (!fresh.exists) return { valid: false as const, reason: 'not_found' as const };
+        const cur = mapAuthToken(fresh.id, fresh.data()!);
+        if (cur.usedAt) return { valid: false as const, reason: 'already_used' as const };
+        const now = new Date();
+        const nextAttempts = cur.attempts + 1;
+        tx.update(tokenRef, { usedAt: now, attempts: nextAttempts });
+        return {
+          valid: true as const,
+          record: { ...cur, usedAt: now, attempts: nextAttempts },
+        };
+      }, 'authTokens.verifyAndConsume');
+    },
+  };
+
+  const crm: CrmRepository = {
+    async listNotes(barbershopId, clientId) {
+      const q = await driver
+        .collection(`barbershops/${barbershopId}/clientNotes`)
+        .where('clientId', '==', clientId)
+        .get();
+      return q.docs
+        .map((d) => mapClientNote(d.id, barbershopId, d.data()!))
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    },
+    async addNote(input) {
+      return driver.runTransaction(async (tx) => {
+        const nextId = await nextSequence(tx, driver, 'clientNotes');
+        const now = new Date();
+        const entity: ClientNoteEntity = {
+          ...input,
+          id: nextId,
+          legacyId: nextId,
+          createdAt: now,
+        };
+        tx.create(
+          driver.doc(`barbershops/${input.barbershopId}/clientNotes/${nextId}`),
+          stripUndefinedFields({ ...entity }),
+        );
+        return entity;
+      }, 'crm.addNote');
+    },
+    async listCutPhotos(barbershopId, clientId) {
+      const q = await driver
+        .collection(`barbershops/${barbershopId}/cutPhotos`)
+        .where('clientId', '==', clientId)
+        .get();
+      return q.docs
+        .map((d) => mapCutPhoto(d.id, barbershopId, d.data()!))
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    },
+    async findCutPhoto(barbershopId, photoId) {
+      const snap = await driver.doc(`barbershops/${barbershopId}/cutPhotos/${photoId}`).get();
+      if (!snap.exists) return null;
+      const mapped = mapCutPhoto(snap.id, barbershopId, snap.data()!);
+      assertTenantOwnership(barbershopId, mapped.barbershopId, 'foto de corte');
+      return mapped;
+    },
+    async addCutPhoto(input) {
+      assertNoRawBase64Image(input.imageUrl, 'imageUrl');
+      if (input.imageData && input.imageData.length > 0) {
+        throw new ValidationError('imageData base64 inline não deve ser gravado no Firestore; utilize StorageProvider.');
+      }
+      return driver.runTransaction(async (tx) => {
+        const nextId = await nextSequence(tx, driver, 'cutPhotos');
+        const now = new Date();
+        const entity: ClientCutPhotoEntity = {
+          ...input,
+          id: nextId,
+          legacyId: nextId,
+          imageData: null,
+          createdAt: now,
+        };
+        tx.create(
+          driver.doc(`barbershops/${input.barbershopId}/cutPhotos/${nextId}`),
+          stripUndefinedFields({ ...entity }),
+        );
+        return entity;
+      }, 'crm.addCutPhoto');
+    },
+    async deleteCutPhoto(barbershopId, photoId) {
+      const ref = driver.doc(`barbershops/${barbershopId}/cutPhotos/${photoId}`);
+      const snap = await ref.get();
+      if (!snap.exists) return false;
+      assertTenantOwnership(barbershopId, Number(snap.data()!['barbershopId']), 'foto de corte');
+      await ref.delete();
+      return true;
+    },
+  };
+
+  const support: SupportRepository = {
+    async createTicket(input) {
+      return driver.runTransaction(async (tx) => {
+        const nextId = await nextSequence(tx, driver, 'supportTickets');
+        const now = new Date();
+        const entity: SupportTicketEntity = {
+          ...input,
+          id: nextId,
+          legacyId: nextId,
+          createdAt: now,
+        };
+        tx.create(
+          driver.doc(`supportTickets/${nextId}`),
+          stripUndefinedFields({ ...entity }),
+        );
+        return entity;
+      }, 'support.createTicket');
+    },
+    async listTickets(limit = 50) {
+      const q = await driver
+        .collection('supportTickets')
+        .orderBy('id', 'desc')
+        .limit(limit)
+        .get();
+      return q.docs.map((d) => mapSupportTicket(d.id, d.data()!));
+    },
+  };
+
+  const platformConfig: PlatformConfigRepository = {
+    async getValue(key) {
+      const snap = await driver.doc(`platformSettings/${key}`).get();
+      if (!snap.exists) return null;
+      return String(snap.data()!['value'] ?? '');
+    },
+    async setValue(key, value) {
+      const now = new Date();
+      await driver.doc(`platformSettings/${key}`).set({ key, value, updatedAt: now }, { merge: true });
+      return { key, value, updatedAt: now };
+    },
+  };
+
+  const telemetry: TelemetryRepository = {
+    async recordSystemLog(input) {
+      return driver.runTransaction(async (tx) => {
+        const nextId = await nextSequence(tx, driver, 'systemLogs');
+        const now = new Date();
+        const entity: SystemLogEntity = {
+          ...input,
+          id: nextId,
+          createdAt: now,
+        };
+        tx.create(
+          driver.doc(`systemLogs/${nextId}`),
+          stripUndefinedFields({ ...entity }),
+        );
+        return entity;
+      }, 'telemetry.recordSystemLog');
+    },
+    async listSystemLogs(filters) {
+      const q = await driver
+        .collection('systemLogs')
+        .orderBy('id', 'desc')
+        .limit(500)
+        .get();
+      let items = q.docs.map((d) => mapSystemLog(d.id, d.data()!));
+      if (filters.level && ['info', 'warn', 'error', 'critical'].includes(filters.level)) {
+        items = items.filter((l) => l.level === filters.level);
+      }
+      if (filters.category) {
+        items = items.filter((l) => l.category === filters.category);
+      }
+      if (filters.search) {
+        const needle = filters.search.toLowerCase();
+        items = items.filter(
+          (l) =>
+            l.message.toLowerCase().includes(needle) ||
+            l.route.toLowerCase().includes(needle) ||
+            l.correlationId.toLowerCase().includes(needle),
+        );
+      }
+      const total = items.length;
+      const offset = (filters.page - 1) * filters.pageSize;
+      return {
+        items: items.slice(offset, offset + filters.pageSize),
+        total,
+      };
+    },
+    async listRecentAlerts(sinceDate, limit = 25) {
+      const q = await driver
+        .collection('systemLogs')
+        .orderBy('id', 'desc')
+        .limit(200)
+        .get();
+      const sinceMs = sinceDate.getTime();
+      return q.docs
+        .map((d) => mapSystemLog(d.id, d.data()!))
+        .filter(
+          (l) =>
+            l.createdAt.getTime() >= sinceMs &&
+            (l.level === 'error' || l.level === 'critical'),
+        )
+        .slice(0, limit);
+    },
+    async recordClientError(input) {
+      return driver.runTransaction(async (tx) => {
+        const nextId = await nextSequence(tx, driver, 'clientErrorLogs');
+        const now = new Date();
+        const entity: ClientErrorLogEntity = {
+          ...input,
+          id: nextId,
+          createdAt: now,
+        };
+        tx.create(
+          driver.doc(`clientErrorLogs/${nextId}`),
+          stripUndefinedFields({ ...entity }),
+        );
+        return entity;
+      }, 'telemetry.recordClientError');
+    },
+    async listClientErrors(limit = 50) {
+      const q = await driver
+        .collection('clientErrorLogs')
+        .orderBy('id', 'desc')
+        .limit(limit)
+        .get();
+      return q.docs.map((d) => mapClientErrorLog(d.id, d.data()!));
+    },
+    async getHealthMetrics24h() {
+      const oneDayAgoMs = Date.now() - 24 * 3600_000;
+      const oneHourAgoMs = Date.now() - 3600_000;
+      const nowMs = Date.now();
+      const [sysSnap, cliSnap, sessSnap, shopsSnap] = await Promise.all([
+        driver.collection('systemLogs').orderBy('id', 'desc').limit(300).get(),
+        driver.collection('clientErrorLogs').orderBy('id', 'desc').limit(300).get(),
+        driver.collection('sessions').get(),
+        driver.collection('barbershops').get(),
+      ]);
+      const sysLogs = sysSnap.docs.map((d) => mapSystemLog(d.id, d.data()!));
+      const cliLogs = cliSnap.docs.map((d) => mapClientErrorLog(d.id, d.data()!));
+      const activeSessions = sessSnap.docs
+        .map((d) => mapSession(d.id, d.data()!))
+        .filter((s) => !s.revokedAt && s.expiresAt.getTime() > nowMs).length;
+
+      return {
+        systemErrors24h: sysLogs.filter(
+          (l) =>
+            l.createdAt.getTime() >= oneDayAgoMs &&
+            (l.level === 'error' || l.level === 'critical'),
+        ).length,
+        clientErrors24h: cliLogs.filter((c) => c.createdAt.getTime() >= oneDayAgoMs).length,
+        criticalLastHour: sysLogs.filter(
+          (l) => l.createdAt.getTime() >= oneHourAgoMs && l.level === 'critical',
+        ).length,
+        activeSessions,
+        totalBarbershops: shopsSnap.size,
+      };
+    },
   };
 
   return {
     provider: 'firestore',
+    firestoreDriver: driver,
     users,
     barbershops,
     team,
@@ -1318,6 +1896,11 @@ export function createFirestoreDatabaseContext(driver: FirestoreDriver): Databas
     integrity,
     sessions,
     superadmin,
+    authTokens,
+    crm,
+    support,
+    platformConfig,
+    telemetry,
   };
 }
 
@@ -2031,5 +2614,112 @@ function mapAdminAccount(id: string, d: Record<string, unknown>): AdminAccountEn
     lastLoginAt: toNullableDate(d['lastLoginAt']),
     createdAt: toDate(d['createdAt']),
     updatedAt: toDate(d['updatedAt']),
+  };
+}
+
+function mapAuthToken(id: string, d: Record<string, unknown>): AuthTokenEntity {
+  const numId = Number(d['id'] ?? 0);
+  return {
+    id: numId,
+    legacyId: Number(d['legacyId'] ?? numId),
+    userId: d['userId'] != null ? Number(d['userId']) : null,
+    email: String(d['email'] ?? ''),
+    purpose: (d['purpose'] as AuthTokenEntity['purpose']) || 'verify_email',
+    tokenHash: String(d['tokenHash'] ?? id),
+    attempts: Number(d['attempts'] ?? 0),
+    maxAttempts: Number(d['maxAttempts'] ?? 5),
+    metadataJson: (d['metadataJson'] as Record<string, unknown> | null) ?? null,
+    expiresAt: toDate(d['expiresAt']),
+    usedAt: toNullableDate(d['usedAt']),
+    createdAt: toDate(d['createdAt']),
+  };
+}
+
+function mapClientNote(
+  id: string,
+  barbershopId: number,
+  d: Record<string, unknown>,
+): ClientNoteEntity {
+  const numId = Number(d['id'] ?? id);
+  return {
+    id: numId,
+    legacyId: Number(d['legacyId'] ?? numId),
+    barbershopId: Number(d['barbershopId'] ?? barbershopId),
+    clientId: Number(d['clientId'] ?? 0),
+    userId: d['userId'] != null ? Number(d['userId']) : null,
+    authorName: String(d['authorName'] ?? 'Equipe'),
+    content: String(d['content'] ?? ''),
+    createdAt: toDate(d['createdAt']),
+  };
+}
+
+function mapCutPhoto(
+  id: string,
+  barbershopId: number,
+  d: Record<string, unknown>,
+): ClientCutPhotoEntity {
+  const numId = Number(d['id'] ?? id);
+  return {
+    id: numId,
+    legacyId: Number(d['legacyId'] ?? numId),
+    barbershopId: Number(d['barbershopId'] ?? barbershopId),
+    clientId: Number(d['clientId'] ?? 0),
+    appointmentId: d['appointmentId'] != null ? Number(d['appointmentId']) : null,
+    professionalId: d['professionalId'] != null ? Number(d['professionalId']) : null,
+    imageUrl: (d['imageUrl'] as string | null) ?? null,
+    imageData: (d['imageData'] as string | null) ?? null,
+    imageMimeType: (d['imageMimeType'] as string | null) ?? null,
+    caption: String(d['caption'] ?? ''),
+    consentGranted: Boolean(d['consentGranted'] ?? false),
+    isPrivate: Boolean(d['isPrivate'] ?? true),
+    takenAt: String(d['takenAt'] ?? ''),
+    createdAt: toDate(d['createdAt']),
+  };
+}
+
+function mapSupportTicket(id: string, d: Record<string, unknown>): SupportTicketEntity {
+  const numId = Number(d['id'] ?? id);
+  return {
+    id: numId,
+    legacyId: Number(d['legacyId'] ?? numId),
+    name: String(d['name'] ?? ''),
+    email: String(d['email'] ?? ''),
+    subject: String(d['subject'] ?? ''),
+    message: String(d['message'] ?? ''),
+    status: String(d['status'] ?? 'open'),
+    createdAt: toDate(d['createdAt']),
+  };
+}
+
+function mapSystemLog(id: string, d: Record<string, unknown>): SystemLogEntity {
+  return {
+    id: Number(d['id'] ?? id),
+    correlationId: String(d['correlationId'] ?? ''),
+    level: String(d['level'] ?? 'info'),
+    category: String(d['category'] ?? 'http'),
+    route: String(d['route'] ?? ''),
+    method: String(d['method'] ?? ''),
+    statusCode: d['statusCode'] != null ? Number(d['statusCode']) : null,
+    durationMs: d['durationMs'] != null ? Number(d['durationMs']) : null,
+    message: String(d['message'] ?? ''),
+    detailsJson: (d['detailsJson'] as Record<string, unknown> | null) ?? null,
+    barbershopId: d['barbershopId'] != null ? Number(d['barbershopId']) : null,
+    userId: d['userId'] != null ? Number(d['userId']) : null,
+    createdAt: toDate(d['createdAt']),
+  };
+}
+
+function mapClientErrorLog(id: string, d: Record<string, unknown>): ClientErrorLogEntity {
+  return {
+    id: Number(d['id'] ?? id),
+    barbershopId: d['barbershopId'] != null ? Number(d['barbershopId']) : null,
+    userId: d['userId'] != null ? Number(d['userId']) : null,
+    severity: String(d['severity'] ?? 'error'),
+    correlationId: String(d['correlationId'] ?? ''),
+    route: String(d['route'] ?? ''),
+    message: String(d['message'] ?? ''),
+    stack: String(d['stack'] ?? ''),
+    userAgent: String(d['userAgent'] ?? ''),
+    createdAt: toDate(d['createdAt']),
   };
 }

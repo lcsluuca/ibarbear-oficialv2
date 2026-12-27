@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
 import type { Express, Request, Response } from 'express';
-import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../db/index.ts';
-import { barbershops, DEFAULT_WEEKLY_SCHEDULE, userSessions, users } from '../db/schema.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from '../db/schema.ts';
 import { getEnvConfig } from '../config/env.ts';
 import { logStructured, maskEmail } from '../lib/logger.ts';
 import {
@@ -32,6 +30,7 @@ import {
   sendVerificationEmail,
 } from '../services/emailService.ts';
 import { evaluatePasswordStrength } from '../utils/scheduling.ts';
+import { getDatabaseContext } from '../database/repositories/factory.ts';
 
 export interface AuthSecurityRouteDeps {
   generateUniqueSlug: (baseName: string) => Promise<string>;
@@ -113,11 +112,8 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           return;
         }
 
-        const [existing] = await db
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.email, email))
-          .limit(1);
+        const ctx = getDatabaseContext();
+        const existing = await ctx.users.findByEmail(email);
         if (existing) {
           res.status(409).json({ error: 'Já existe uma conta cadastrada com este e-mail.' });
           return;
@@ -127,35 +123,55 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         const verificationCode = crypto.randomBytes(3).toString('hex').toUpperCase();
         const uid = `local:${crypto.randomUUID()}`;
 
-        const [createdUser] = await db
-          .insert(users)
-          .values({
-            uid,
-            email,
-            name,
-            passwordHash,
-            emailVerified: false,
-            verificationToken: null,
-            role: 'owner',
-            tokenVersion: 1,
-          })
-          .returning();
+        const createdUser = await ctx.users.create({
+          uid,
+          email,
+          name,
+          passwordHash,
+          emailVerified: false,
+          role: 'owner',
+          avatarUrl: null,
+          tokenVersion: 1,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          passwordChangedAt: null,
+        });
 
         const shopName = barbershopName?.trim() || `Barbearia ${name.split(' ')[0]}`;
         const slug = await generateUniqueSlug(shopName);
-        await db.insert(barbershops).values({
+        await ctx.barbershops.create({
           ownerId: createdUser.id,
           name: shopName,
           slug,
+          description: '',
+          logoUrl: null,
+          coverUrl: null,
+          galleryJson: [],
+          accentColor: '#5B45F6',
+          themeStyle: 'minimal',
+          phone: '',
+          whatsapp: '',
           email,
+          instagram: '',
+          address: '',
+          city: '',
+          state: '',
+          timezone: 'America/Sao_Paulo',
           businessHoursJson: DEFAULT_WEEKLY_SCHEDULE,
-          plan: 'trial',
-          subscriptionStatus: 'trialing',
-          subscriptionExpiresAt: new Date(Date.now() + 14 * 86400000),
+          crmConfigJson: null,
+          financeConfigJson: null,
+          showProducts: true,
           onboardingStep: 1,
           onboardingCompleted: false,
           isDemo: false,
+          isSandbox: false,
+          sandboxParentShopId: null,
+          sandboxLastResetAt: null,
           isPublished: false,
+          plan: 'trial',
+          subscriptionStatus: 'trialing',
+          subscriptionExpiresAt: new Date(Date.now() + 14 * 86400000),
+          mpPreapprovalId: null,
         });
 
         await issueHashedAuthToken({
@@ -233,8 +249,9 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           return;
         }
 
+        const ctx = getDatabaseContext();
         const email = parsed.data.email.toLowerCase();
-        const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+        const user = await ctx.users.findByEmail(email);
         if (!user || !user.passwordHash) {
           res.status(401).json({ error: 'E-mail ou senha incorretos.' });
           return;
@@ -254,13 +271,10 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           const lockUntil =
             nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
 
-          await db
-            .update(users)
-            .set({
-              failedLoginAttempts: nextAttempts,
-              lockedUntil: lockUntil,
-            })
-            .where(eq(users.id, user.id));
+          await ctx.users.update(user.id, {
+            failedLoginAttempts: nextAttempts,
+            lockedUntil: lockUntil,
+          });
 
           logStructured({
             level: 'warn',
@@ -290,10 +304,10 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         }
 
         if ((user.failedLoginAttempts ?? 0) > 0 || user.lockedUntil) {
-          await db
-            .update(users)
-            .set({ failedLoginAttempts: 0, lockedUntil: null })
-            .where(eq(users.id, user.id));
+          await ctx.users.update(user.id, {
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+          });
         }
 
         const cfg = getEnvConfig();
@@ -341,8 +355,9 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
 
   app.post('/api/auth/demo', async (req: AuthRequest, res) => {
     try {
+      const ctx = getDatabaseContext();
       const { userId } = await ensureDemoTenant();
-      const [demoUser] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      const demoUser = await ctx.users.findById(userId);
       if (!demoUser) {
         res.status(500).json({ error: 'Ambiente de demonstração indisponível.' });
         return;
@@ -389,12 +404,8 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
 
   app.get('/api/auth/sessions', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const list = await db
-        .select()
-        .from(userSessions)
-        .where(eq(userSessions.userId, req.authUser!.id))
-        .orderBy(desc(userSessions.lastSeenAt))
-        .limit(20);
+      const ctx = getDatabaseContext();
+      const list = await ctx.sessions.listByUser(req.authUser!.id, 20);
 
       const nowMs = Date.now();
       res.json({
@@ -425,12 +436,9 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         res.status(400).json({ error: 'Sessão inválida.' });
         return;
       }
-      const [sess] = await db
-        .select()
-        .from(userSessions)
-        .where(and(eq(userSessions.jti, jti), eq(userSessions.userId, req.authUser!.id)))
-        .limit(1);
-      if (!sess) {
+      const ctx = getDatabaseContext();
+      const sess = await ctx.sessions.findByJti(jti);
+      if (!sess || sess.userId !== req.authUser!.id) {
         res.status(404).json({ error: 'Sessão não encontrada.' });
         return;
       }
@@ -458,11 +466,8 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
 
       let nextToken: string | undefined;
       if (keepCurrent) {
-        const [fresh] = await db
-          .select()
-          .from(users)
-          .where(eq(users.id, req.authUser!.id))
-          .limit(1);
+        const ctx = getDatabaseContext();
+        const fresh = await ctx.users.findById(req.authUser!.id);
         if (fresh) {
           const cfg = getEnvConfig();
           const newSession = await createPersistedSession({
@@ -504,11 +509,8 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           res.status(400).json({ error: 'Informe o código de verificação.' });
           return;
         }
-        const [u] = await db
-          .select()
-          .from(users)
-          .where(eq(users.id, req.authUser!.id))
-          .limit(1);
+        const ctx = getDatabaseContext();
+        const u = await ctx.users.findById(req.authUser!.id);
         if (!u) {
           res.status(404).json({ error: 'Conta não encontrada.' });
           return;
@@ -525,12 +527,7 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           rawToken: normalizedCode,
         });
 
-        const legacyMatched =
-          !tokenResult.valid &&
-          Boolean(u.verificationToken) &&
-          u.verificationToken === normalizedCode;
-
-        if (!tokenResult.valid && !legacyMatched) {
+        if (!tokenResult.valid) {
           res.status(400).json({
             error:
               tokenResult.reason === 'max_attempts'
@@ -542,10 +539,7 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           return;
         }
 
-        await db
-          .update(users)
-          .set({ emailVerified: true, verificationToken: null })
-          .where(eq(users.id, u.id));
+        await ctx.users.update(u.id, { emailVerified: true });
         res.json({ ok: true, emailVerified: true });
       } catch {
         res.status(500).json({ error: 'Erro ao verificar e-mail.' });
@@ -559,11 +553,8 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
     createRateLimitMiddleware(RATE_LIMIT_POLICIES.verifyEmail),
     async (req: AuthRequest, res) => {
       try {
-        const [u] = await db
-          .select()
-          .from(users)
-          .where(eq(users.id, req.authUser!.id))
-          .limit(1);
+        const ctx = getDatabaseContext();
+        const u = await ctx.users.findById(req.authUser!.id);
         if (!u) {
           res.status(404).json({ error: 'Conta não encontrada.' });
           return;
@@ -607,8 +598,9 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           res.status(400).json({ error: 'Informe um e-mail válido.' });
           return;
         }
+        const ctx = getDatabaseContext();
         const email = parsed.data.email.toLowerCase();
-        const [u] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+        const u = await ctx.users.findByEmail(email);
 
         if (u && u.passwordHash) {
           const rawToken = crypto.randomBytes(24).toString('hex');
@@ -664,15 +656,11 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
           rawToken: parsed.data.token,
         });
 
-        let targetUser: typeof users.$inferSelect | undefined;
-        if (consumed.valid && consumed.record?.userId) {
-          const [u] = await db
-            .select()
-            .from(users)
-            .where(eq(users.id, consumed.record.userId))
-            .limit(1);
-          targetUser = u;
-        }
+        const ctx = getDatabaseContext();
+        const targetUser =
+          consumed.valid && consumed.record?.userId
+            ? await ctx.users.findById(consumed.record.userId)
+            : null;
 
         if (!targetUser) {
           res.status(400).json({ error: 'Link de recuperação inválido, expirado ou já utilizado.' });
@@ -680,17 +668,12 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         }
 
         const passwordHash = await hashPassword(parsed.data.password);
-        await db
-          .update(users)
-          .set({
-            passwordHash,
-            resetToken: null,
-            resetTokenExpiresAt: null,
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            passwordChangedAt: new Date(),
-          })
-          .where(eq(users.id, targetUser.id));
+        await ctx.users.update(targetUser.id, {
+          passwordHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          passwordChangedAt: new Date(),
+        });
 
         await revokeAllUserSessions(targetUser.id, 'password_reset');
 
@@ -721,7 +704,8 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         return;
       }
 
-      const [u] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+      const ctx = getDatabaseContext();
+      const u = await ctx.users.findById(req.authUser!.id);
       if (!u || !u.passwordHash) {
         res.status(400).json({
           error: 'Esta conta utiliza autenticação externa (Google) e não possui senha local.',
@@ -736,14 +720,11 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
       }
 
       const passwordHash = await hashPassword(parsed.data.newPassword);
-      await db
-        .update(users)
-        .set({ passwordHash, passwordChangedAt: new Date() })
-        .where(eq(users.id, u.id));
+      await ctx.users.update(u.id, { passwordHash, passwordChangedAt: new Date() });
 
       await revokeAllUserSessions(u.id, 'password_changed', req.sessionJti);
 
-      const [freshUser] = await db.select().from(users).where(eq(users.id, u.id)).limit(1);
+      const freshUser = await ctx.users.findById(u.id);
       const cfg = getEnvConfig();
       const newSession = await createPersistedSession({
         userId: u.id,
@@ -783,13 +764,14 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         res.status(400).json({ error: 'Informe um novo e-mail válido.' });
         return;
       }
+      const ctx = getDatabaseContext();
       const nextEmail = parsed.data.newEmail.toLowerCase();
-      const [u] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+      const u = await ctx.users.findById(req.authUser!.id);
       if (!u || nextEmail === u.email.toLowerCase()) {
         res.status(400).json({ error: 'Informe um endereço diferente do e-mail atual.' });
         return;
       }
-      const [dup] = await db.select({ id: users.id }).from(users).where(eq(users.email, nextEmail)).limit(1);
+      const dup = await ctx.users.findByEmail(nextEmail);
       if (dup) {
         res.status(409).json({ error: 'Este e-mail já está vinculado a outra conta.' });
         return;
@@ -849,11 +831,9 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
         res.status(400).json({ error: 'Link de alteração inválido ou expirado.' });
         return;
       }
+      const ctx = getDatabaseContext();
       const nextEmail = consumed.record.email.toLowerCase();
-      await db
-        .update(users)
-        .set({ email: nextEmail, emailVerified: true })
-        .where(eq(users.id, consumed.record.userId));
+      await ctx.users.update(consumed.record.userId, { email: nextEmail, emailVerified: true });
       await revokeAllUserSessions(consumed.record.userId, 'email_changed');
       res.json({ ok: true, email: nextEmail });
     } catch {

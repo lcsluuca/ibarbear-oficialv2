@@ -1,0 +1,68 @@
+name: iBarbear Firebase Emulator & Quality Suite
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firebase-emulator-tests:
+    name: Auth + Firestore Emulators (Java 25 / demo-ibarbear) + CT-141..CT-200
+    runs-on: ubuntu-latest
+    env:
+      APP_ENV: test
+      DATABASE_PROVIDER: firestore
+      FIREBASE_PROJECT_ID: demo-ibarbear
+      FIRESTORE_DATABASE_ID: (default)
+      FIREBASE_PLAN_MODE: spark
+      FIREBASE_EDITION: standard
+      REQUIRE_EMULATOR: 'true'
+      SESSION_SIGNING_SECRET: ci-only-ephemeral-signing-secret-min-32-chars!!
+      ADMIN_MFA_ENCRYPTION_KEY: ci-only-ephemeral-mfa-key-minimum-32-chars!!
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java JDK 25 (required by latest Firebase Emulator Suite)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: Verify Java runtime
+        run: java -version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint TypeScript & Firestore Security Rules
+        run: |
+          npm run lint
+          npm run rules:lint
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Run Firebase Doctor (non-destructive)
+        run: npm run firebase:doctor
+
+      - name: Run CT-141..CT-200 inside official Auth + Firestore Emulators (demo-ibarbear)
+        run: |
+          npx --yes firebase-tools@latest emulators:exec \
+            --project demo-ibarbear \
+            --only auth,firestore \
+            "REQUIRE_EMULATOR=true FIREBASE_PROJECT_ID=demo-ibarbear FIRESTORE_DATABASE_ID='(default)' npm run test:ct141-200"
+
+      - name: Build frontend bundle
+        run: npm run build

@@ -798,7 +798,7 @@ async function main() {
     await runCase('CT-097', 'Health endpoints (/live, /ready) e painel restrito de Saúde do Sistema', async () => {
       const live = await httpJson<{ status: string; version: string }>(baseUrl, '/api/health/live');
       assert.equal(live.status, 200);
-      assert.ok(live.data.version === '4.0.0-beta.1' || live.data.version === '3.2.2');
+      assert.ok(live.data.version === '4.0.0-beta.2' || live.data.version === '4.0.0-beta.1' || live.data.version === '3.2.2');
 
       const ready = await httpJson<{ status: string; checks: { database: string; schema: string } }>(
         baseUrl,

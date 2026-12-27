@@ -11,6 +11,17 @@ export interface StoredObjectMeta {
   mimeType: string;
   byteLength: number;
   sha256: string;
+  isPrivate: boolean;
+}
+
+export interface StorageStatsReport {
+  provider: StorageProviderName;
+  totalFiles: number;
+  totalBytes: number;
+  publicFiles: number;
+  privateFiles: number;
+  byShopCount: number;
+  baseDir: string;
 }
 
 export interface StorageProvider {
@@ -26,6 +37,7 @@ export interface StorageProvider {
   }): Promise<StoredObjectMeta>;
   readObject(objectKey: string): Promise<Buffer | null>;
   deleteObject(objectKey: string): Promise<boolean>;
+  getStats?(): Promise<StorageStatsReport>;
 }
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -36,27 +48,123 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/svg+xml': 'svg',
 };
 
+const EXT_TO_ALLOWED_MIMES: Record<string, string[]> = {
+  png: ['image/png'],
+  jpg: ['image/jpeg', 'image/jpg'],
+  jpeg: ['image/jpeg', 'image/jpg'],
+  webp: ['image/webp'],
+  svg: ['image/svg+xml'],
+};
+
+export function detectImageSignature(buffer: Buffer): { mimeType: string; ext: string } | null {
+  if (buffer.length < 4) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { mimeType: 'image/png', ext: 'png' };
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg' };
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', ext: 'webp' };
+  }
+  // Sanitized SVG
+  const headText = buffer.subarray(0, Math.min(buffer.length, 4096)).toString('utf8').trimStart();
+  if (/^(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(headText)) {
+    const fullText = buffer.toString('utf8');
+    if (
+      /<script\b/i.test(fullText) ||
+      /on[a-z]+\s*=/i.test(fullText) ||
+      /javascript:/i.test(fullText) ||
+      /<foreignObject\b/i.test(fullText)
+    ) {
+      throw new ValidationError('SVG rejeitado por conter scripts ou atributos ativos não permitidos.');
+    }
+    return { mimeType: 'image/svg+xml', ext: 'svg' };
+  }
+  return null;
+}
+
 export function parseBase64Payload(
   input: string,
   fallbackMime = 'image/png',
 ): { buffer: Buffer; mimeType: string; ext: string } {
   const trimmed = input.trim();
   const match = /^data:([^;]+);base64,(.+)$/i.exec(trimmed);
-  let mimeType = fallbackMime.toLowerCase();
+  let declaredMime = fallbackMime.toLowerCase();
   let rawBase64 = trimmed;
   if (match) {
-    mimeType = match[1].toLowerCase();
+    declaredMime = match[1].toLowerCase();
     rawBase64 = match[2];
   }
-  const ext = MIME_TO_EXT[mimeType] || 'bin';
-  const buffer = Buffer.from(rawBase64, 'base64');
+  if (!MIME_TO_EXT[declaredMime]) {
+    throw new ValidationError(`MIME de imagem não suportado: ${declaredMime}.`);
+  }
+  const cleanB64 = rawBase64.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
+    throw new ValidationError('Conteúdo Base64 inválido.');
+  }
+  const buffer = Buffer.from(cleanB64, 'base64');
   if (buffer.length === 0) {
     throw new ValidationError('Arquivo de imagem vazio ou Base64 inválido.');
   }
-  if (buffer.length > 5 * 1024 * 1024) {
-    throw new ValidationError('Imagem excede o limite de 5 MB permitido pelo StorageProvider.');
+  const maxBytes = getEnvConfig().storage.maxUploadBytes;
+  if (buffer.length > maxBytes) {
+    throw new ValidationError(
+      `Imagem excede o limite de ${(maxBytes / (1024 * 1024)).toFixed(1)} MB permitido pelo StorageProvider.`,
+    );
   }
-  return { buffer, mimeType, ext };
+  const detected = detectImageSignature(buffer);
+  if (!detected) {
+    throw new ValidationError('Assinatura binária inválida: apenas PNG, JPEG, WEBP e SVG seguro são aceitos.');
+  }
+  const expectedNormalized = declaredMime === 'image/jpg' ? 'image/jpeg' : declaredMime;
+  if (detected.mimeType !== expectedNormalized) {
+    throw new ValidationError(
+      `Divergência entre MIME declarado (${declaredMime}) e assinatura binária (${detected.mimeType}).`,
+    );
+  }
+  return { buffer, mimeType: detected.mimeType, ext: detected.ext };
+}
+
+export function assertSafeStorageSegment(objectKey: string): string[] {
+  if (!objectKey || objectKey.includes('\0') || objectKey.includes('\\')) {
+    throw new ValidationError('Caminho de arquivo inválido.');
+  }
+  const normalized = objectKey.replace(/^\/+/, '');
+  const parts = normalized.split('/');
+  if (parts.length !== 3) {
+    throw new ValidationError('Estrutura de objectKey inválida.');
+  }
+  const [shopSeg, folder, file] = parts;
+  if (!/^shop_\d+$/.test(shopSeg) || !/^[a-zA-Z0-9._-]+$/.test(file) || file.includes('..')) {
+    throw new ValidationError('Segmento de arquivo inseguro ou inválido.');
+  }
+  const allowedFolders = new Set(['logos', 'covers', 'products', 'professionals', 'clients', 'cut_photos']);
+  if (!allowedFolders.has(folder)) {
+    throw new ValidationError('Pasta de armazenamento não permitida.');
+  }
+  const ext = path.extname(file).slice(1).toLowerCase();
+  if (!EXT_TO_ALLOWED_MIMES[ext]) {
+    throw new ValidationError('Extensão de arquivo não permitida.');
+  }
+  return parts;
 }
 
 export class LocalPersistentStorageProvider implements StorageProvider {
@@ -68,10 +176,12 @@ export class LocalPersistentStorageProvider implements StorageProvider {
   }
 
   private resolveSafePath(objectKey: string): string {
-    const clean = objectKey.replace(/^\/+/, '').replace(/\.\./g, '');
+    assertSafeStorageSegment(objectKey);
+    const clean = objectKey.replace(/^\/+/, '');
     const target = path.resolve(this.baseDir, clean);
-    if (!target.startsWith(this.baseDir)) {
-      throw new ValidationError('Caminho de arquivo inválido.');
+    const rel = path.relative(this.baseDir, target);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new ValidationError('Tentativa de path traversal bloqueada.');
     }
     return target;
   }
@@ -85,23 +195,29 @@ export class LocalPersistentStorageProvider implements StorageProvider {
     consentGranted?: boolean;
     isPrivate?: boolean;
   }): Promise<StoredObjectMeta> {
-    if (params.folder === 'cut_photos' && params.consentGranted === false) {
+    if (!Number.isInteger(params.barbershopId) || params.barbershopId <= 0) {
+      throw new ValidationError('barbershopId inválido para upload.');
+    }
+    if (params.folder === 'cut_photos' && params.consentGranted !== true) {
       throw new ValidationError(
         'Upload de foto de corte exige consentimento explícito registrado (LGPD).',
       );
     }
     const parsed = parseBase64Payload(params.dataUriOrBase64, params.mimeType);
     const sha256 = crypto.createHash('sha256').update(parsed.buffer).digest('hex');
+    const safeEntity = String(params.entityId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'item';
+    const isPrivate =
+      params.isPrivate ?? (params.folder === 'clients' || params.folder === 'cut_photos');
     const objectKey = path.posix.join(
       `shop_${params.barbershopId}`,
       params.folder,
-      `${params.entityId}_${sha256.slice(0, 12)}.${parsed.ext}`,
+      `${safeEntity}_${sha256.slice(0, 12)}.${parsed.ext}`,
     );
     const absPath = this.resolveSafePath(objectKey);
     await fs.mkdir(path.dirname(absPath), { recursive: true });
     await fs.writeFile(absPath, parsed.buffer);
 
-    const visibilityPrefix = params.isPrivate ? '/api/storage/private' : '/api/storage/public';
+    const visibilityPrefix = isPrivate ? '/api/storage/private' : '/api/storage/public';
     return {
       provider: this.name,
       objectKey,
@@ -109,6 +225,7 @@ export class LocalPersistentStorageProvider implements StorageProvider {
       mimeType: parsed.mimeType,
       byteLength: parsed.buffer.length,
       sha256,
+      isPrivate,
     };
   }
 
@@ -129,6 +246,55 @@ export class LocalPersistentStorageProvider implements StorageProvider {
     } catch {
       return false;
     }
+  }
+
+  async getStats(): Promise<StorageStatsReport> {
+    let totalFiles = 0;
+    let totalBytes = 0;
+    let publicFiles = 0;
+    let privateFiles = 0;
+    const shops = new Set<string>();
+
+    const walk = async (dir: string, depth = 0): Promise<void> => {
+      if (depth > 4) return;
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth === 0 && /^shop_\d+$/.test(entry.name)) {
+            shops.add(entry.name);
+          }
+          await walk(full, depth + 1);
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.stat(full);
+            totalFiles += 1;
+            totalBytes += st.size;
+            const rel = path.relative(this.baseDir, full).replace(/\\/g, '/');
+            if (/\/(clients|cut_photos)\//.test(`/${rel}`)) privateFiles += 1;
+            else publicFiles += 1;
+          } catch {
+            // ignore transient file
+          }
+        }
+      }
+    };
+
+    await walk(this.baseDir);
+    return {
+      provider: this.name,
+      totalFiles,
+      totalBytes,
+      publicFiles,
+      privateFiles,
+      byShopCount: shops.size,
+      baseDir: this.baseDir,
+    };
   }
 }
 

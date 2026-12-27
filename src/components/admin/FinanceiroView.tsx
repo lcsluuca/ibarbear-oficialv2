@@ -197,7 +197,7 @@ export function FinanceiroView({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-[#6842FF] dark:text-[#B5A0FF]">
-            iBarbear Studio 4.0.0-beta.1 · Financeiro, Governança & Auditoria
+            iBarbear Studio 4.0.0-beta.5 · Financeiro, Governança & Auditoria
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-[-0.03em] mt-0.5">
             Gestão financeira

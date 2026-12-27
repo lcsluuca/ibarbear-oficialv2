@@ -5,7 +5,7 @@ export type AppEnvironment = 'development' | 'test' | 'homologation' | 'producti
 export type DatabaseProviderName = 'postgres' | 'firestore';
 export type StorageProviderName = 'local' | 'external' | 'firebase';
 
-export const APP_VERSION = '4.0.0-beta.1';
+export const APP_VERSION = '4.0.0-beta.5';
 export const APP_DISPLAY_VERSION = `iBarbear Studio ${APP_VERSION} (Firebase Edition)`;
 
 const rawEnvSchema = z.object({
@@ -54,21 +54,33 @@ const rawEnvSchema = z.object({
   MERCADOPAGO_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().min(60).max(3600).optional().default(900),
 
   // Rate limiting
-  RATE_LIMIT_STORE: z.enum(['auto', 'postgres', 'memory']).optional().default('auto'),
+  RATE_LIMIT_STORE: z.enum(['auto', 'postgres', 'firestore', 'memory']).optional().default('auto'),
 
-  // Database provider (Phase 1: postgres default; firestore allowed only in non-production)
+  // Database provider (Phase 1/2: postgres default; firestore allowed only in non-production)
   DATABASE_PROVIDER: z.enum(['postgres', 'firestore']).optional().default('postgres'),
 
-  // Firebase Firestore Homologation / Emulator (kept strictly separate from Auth project if needed)
+  // Firebase Firestore (supports both standalone Standard (default) and Enterprise named DBs)
   FIREBASE_PROJECT_ID: z.string().optional().default(''),
   FIREBASE_CLIENT_EMAIL: z.string().optional().default(''),
   FIREBASE_PRIVATE_KEY: z.string().optional().default(''),
   FIREBASE_DATABASE_ID: z.string().optional().default(''),
+  FIRESTORE_DATABASE_ID: z.string().optional().default(''),
   FIRESTORE_EMULATOR_HOST: z.string().optional().default(''),
+  FIREBASE_PLAN_MODE: z.enum(['auto', 'spark', 'blaze', 'ai_shared_quota']).optional().default('auto'),
+  FIREBASE_EDITION: z.enum(['auto', 'standard', 'enterprise']).optional().default('auto'),
+  FIREBASE_REGION: z.string().optional().default(''),
 
-  // Image Storage abstraction (Phase 1 avoids Base64 inside Firestore)
+  // Image Storage abstraction (Phase 1/2/3 avoids Base64 inside Firestore)
   STORAGE_PROVIDER: z.enum(['local', 'external', 'firebase']).optional().default('local'),
   STORAGE_LOCAL_DIR: z.string().optional().default('./storage/uploads'),
+  STORAGE_MAX_UPLOAD_BYTES: z.coerce.number().int().min(100_000).max(10 * 1024 * 1024).optional().default(5 * 1024 * 1024),
+
+  // Enterprise AI Shared Quota Monitoring (official defaults)
+  SPARK_DAILY_READ_LIMIT: z.coerce.number().int().positive().optional().default(50_000),
+  SPARK_DAILY_WRITE_LIMIT: z.coerce.number().int().positive().optional().default(40_000),
+  SPARK_DAILY_DELETE_LIMIT: z.coerce.number().int().positive().optional().default(20_000),
+  AI_SHARED_DAILY_REALTIME_LIMIT: z.coerce.number().int().positive().optional().default(50_000),
+  SPARK_MONTHLY_EGRESS_BYTES_LIMIT: z.coerce.number().int().positive().optional().default(10 * 1024 * 1024 * 1024),
 
   // Optional AI
   GEMINI_API_KEY: z.string().optional().default(''),
@@ -129,7 +141,7 @@ export interface EnvironmentConfig {
     webhookToleranceSeconds: number;
     autoActivationAllowed: boolean;
   };
-  rateLimitStore: 'auto' | 'postgres' | 'memory';
+  rateLimitStore: 'auto' | 'postgres' | 'firestore' | 'memory';
   databaseProvider: DatabaseProviderName;
   firebase: {
     projectId: string;
@@ -139,12 +151,23 @@ export interface EnvironmentConfig {
     privateKey: string;
     databaseId: string;
     emulatorHost: string;
+    planMode: 'auto' | 'spark' | 'blaze' | 'ai_shared_quota';
+    edition: 'auto' | 'standard' | 'enterprise';
+    region: string;
     hasServiceAccountCredentials: boolean;
     usesEmulator: boolean;
   };
   storage: {
     provider: StorageProviderName;
     localDir: string;
+    maxUploadBytes: number;
+  };
+  spark: {
+    dailyReadLimit: number;
+    dailyWriteLimit: number;
+    dailyDeleteLimit: number;
+    dailyRealtimeUpdateLimit: number;
+    monthlyEgressBytesLimit: number;
   };
   strictEnvValidation: boolean;
 }
@@ -243,7 +266,7 @@ export function loadEnvironmentConfig(
   const fbProjectId = parsed.FIREBASE_PROJECT_ID.trim();
   const fbClientEmail = parsed.FIREBASE_CLIENT_EMAIL.trim();
   const fbPrivateKey = parsed.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n').trim();
-  const fbDatabaseId = parsed.FIREBASE_DATABASE_ID.trim() || '(default)';
+  const fbDatabaseId = (parsed.FIRESTORE_DATABASE_ID.trim() || parsed.FIREBASE_DATABASE_ID.trim());
   const fbEmulatorHost = parsed.FIRESTORE_EMULATOR_HOST.trim();
 
   return {
@@ -311,12 +334,23 @@ export function loadEnvironmentConfig(
       privateKey: fbPrivateKey,
       databaseId: fbDatabaseId,
       emulatorHost: fbEmulatorHost,
+      planMode: parsed.FIREBASE_PLAN_MODE,
+      edition: parsed.FIREBASE_EDITION,
+      region: parsed.FIREBASE_REGION.trim(),
       hasServiceAccountCredentials: Boolean(fbProjectId && fbClientEmail && fbPrivateKey),
       usesEmulator: Boolean(fbEmulatorHost),
     },
     storage: {
       provider: parsed.STORAGE_PROVIDER,
       localDir: parsed.STORAGE_LOCAL_DIR.trim() || './storage/uploads',
+      maxUploadBytes: parsed.STORAGE_MAX_UPLOAD_BYTES,
+    },
+    spark: {
+      dailyReadLimit: parsed.SPARK_DAILY_READ_LIMIT,
+      dailyWriteLimit: parsed.SPARK_DAILY_WRITE_LIMIT,
+      dailyDeleteLimit: parsed.SPARK_DAILY_DELETE_LIMIT,
+      dailyRealtimeUpdateLimit: parsed.AI_SHARED_DAILY_REALTIME_LIMIT,
+      monthlyEgressBytesLimit: parsed.SPARK_MONTHLY_EGRESS_BYTES_LIMIT,
     },
     strictEnvValidation: parseBool(parsed.STRICT_ENV_VALIDATION, false),
   };
@@ -376,7 +410,7 @@ export function getEnvironmentReadiness(cfg: EnvironmentConfig = getEnvConfig())
   }
 
   if (cfg.isProduction && cfg.databaseProvider === 'firestore') {
-    missingRequiredForProduction.push('DATABASE_PROVIDER=postgres (Fase 1 restringe Firestore à homologação)');
+    missingRequiredForProduction.push('DATABASE_PROVIDER=postgres (Fase 2 restringe Firestore à homologação)');
   }
 
   return {

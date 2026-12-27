@@ -1,16 +1,15 @@
-import { getApps, initializeApp, cert, type App } from 'firebase-admin/app';
-import {
-  getFirestore,
-  Timestamp,
-  type Firestore,
-  type Transaction as AdminTransaction,
-  type DocumentReference as AdminDocRef,
-  type Query as AdminQuery,
-} from 'firebase-admin/firestore';
+import { type Firestore, Timestamp, type Transaction as AdminTransaction, type DocumentReference as AdminDocRef, type Query as AdminQuery } from 'firebase-admin/firestore';
 import { getEnvConfig } from '../../../config/env.ts';
 import { assertNonProductionFirestoreTarget } from '../../validators/databaseValidators.ts';
+import {
+  detectFirebasePlanModel,
+  getNamedFirestoreInstance,
+  OFFICIAL_ADMIN_APP_NAME,
+  OFFICIAL_FIRESTORE_DATABASE_ID,
+  type DetectedQuotaPlan,
+} from './connection.ts';
 
-export const HOMOLOG_FIREBASE_APP_NAME = 'ibarbear-firestore-homolog';
+export const HOMOLOG_FIREBASE_APP_NAME = OFFICIAL_ADMIN_APP_NAME;
 
 export type WhereFilterOp = '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | 'array-contains';
 export type OrderDirection = 'asc' | 'desc';
@@ -22,19 +21,107 @@ export interface QuotaCounters {
   transactionRetries: number;
 }
 
+export interface SparkProjectionRow {
+  shopCount: number;
+  estimatedDailyReads: number;
+  estimatedDailyWrites: number;
+  estimatedDailyDeletes: number;
+  estimatedDailyEgressBytes: number;
+  readUsagePctOfSpark: number;
+  writeUsagePctOfSpark: number;
+  withinSparkFreeTier: boolean;
+  limitingFactor: 'reads' | 'writes' | 'none';
+  recommendation: string;
+  basis: 'estimated_model';
+}
+
+export type QuotaAlertThreshold = 50 | 70 | 85 | 95;
+
+export interface QuotaInternalAlert {
+  metric: 'readUnits' | 'writeUnits' | 'realtimeUpdateUnits' | 'deletes';
+  thresholdPct: QuotaAlertThreshold;
+  currentPct: number;
+  severity: 'info' | 'warning' | 'high' | 'critical';
+  message: string;
+  externalNotificationSent: false;
+}
+
 export interface QuotaReport extends QuotaCounters {
+  quotaModel: DetectedQuotaPlan;
+  quotaLabel: 'Spark' | 'Blaze' | 'AI Shared Quota';
+  edition: 'Standard' | 'Enterprise';
   measurementMode: 'measured' | 'estimated';
+  realtimeUpdateUnits: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cacheHitRatePct: number;
+  duplicateQueries: number;
+  activeListeners: number;
+  estimatedPayloadBytes: number;
+  estimatedStorageBytes: number;
+  estimatedEgressBytes: number;
+  monthlyProjection: {
+    estimatedMonthlyReads: number;
+    estimatedMonthlyWrites: number;
+    estimatedMonthlyDeletes: number;
+    estimatedMonthlyEgressBytes: number;
+    estimatedMonthlyStorageBytes: number;
+    withinFreeTier: boolean;
+  };
+  activeDailyLimits: {
+    reads: number;
+    writes: number;
+    deletes: number;
+    realtimeUpdates: number;
+    storageBytes: number;
+    monthlyEgressBytes: number;
+  };
   sparkDailyLimits: {
     reads: number;
     writes: number;
     deletes: number;
+    realtimeUpdates: number;
     storageBytes: number;
+    monthlyEgressBytes: number;
+  };
+  sparkStandardDailyLimits: {
+    reads: number;
+    writes: number;
+    deletes: number;
+    storageBytes: number;
+    monthlyEgressBytes: number;
+  };
+  aiSharedQuotaDailyLimits: {
+    readUnits: number;
+    writeUnits: number;
+    realtimeUpdateUnits: number;
+    deletes: number;
+    sharedStorageBytes: number;
+    monthlyEgressBytes: number;
+    readUnitTrancheBytes: number;
+    writeUnitTrancheBytes: number;
   };
   sparkUsagePercent: {
     reads: number;
     writes: number;
     deletes: number;
+    storage: number;
+    egress: number;
   };
+  aiSharedUsagePercent: {
+    readUnits: number;
+    writeUnits: number;
+    realtimeUpdateUnits: number;
+    deletes: number;
+  };
+  telemetrySources: {
+    appLocalConsumption: 'estimated_app_local';
+    officialCloudQuota: 'unavailable_no_iam_monitoring';
+    sharedGroupAggregate: 'not_accessible_isolated_app';
+  };
+  alerts: QuotaInternalAlert[];
+  highestAlertThresholdPct: QuotaAlertThreshold | null;
+  sparkSafeForHomolog: boolean;
   byOperation: Record<string, QuotaCounters>;
   byTenant: Record<string, QuotaCounters>;
   lastResetAt: string;
@@ -45,6 +132,12 @@ export class QuotaTracker {
   private writes = 0;
   private deletes = 0;
   private transactionRetries = 0;
+  private cacheHits = 0;
+  private cacheMisses = 0;
+  private duplicateQueries = 0;
+  private activeListeners = 0;
+  private estimatedPayloadBytes = 0;
+  private recentQuerySignatures = new Map<string, number>();
   private byOperation = new Map<string, QuotaCounters>();
   private byTenant = new Map<string, QuotaCounters>();
   private lastResetAt = new Date();
@@ -63,16 +156,18 @@ export class QuotaTracker {
     });
   }
 
-  recordRead(count = 1, op = 'read', tenantId = 'global'): void {
+  recordRead(count = 1, op = 'read', tenantId = 'global', approxBytes = 512): void {
     const safe = Math.max(0, count);
     this.reads += safe;
+    this.estimatedPayloadBytes += safe * Math.max(64, approxBytes);
     this.touch(this.byOperation, op, { reads: safe });
     this.touch(this.byTenant, tenantId, { reads: safe });
   }
 
-  recordWrite(count = 1, op = 'write', tenantId = 'global'): void {
+  recordWrite(count = 1, op = 'write', tenantId = 'global', approxBytes = 640): void {
     const safe = Math.max(0, count);
     this.writes += safe;
+    this.estimatedPayloadBytes += safe * Math.max(64, approxBytes);
     this.touch(this.byOperation, op, { writes: safe });
     this.touch(this.byTenant, tenantId, { writes: safe });
   }
@@ -90,44 +185,311 @@ export class QuotaTracker {
     this.touch(this.byTenant, tenantId, { transactionRetries: 1 });
   }
 
+  recordCacheHit(): void {
+    this.cacheHits += 1;
+  }
+
+  recordCacheMiss(): void {
+    this.cacheMisses += 1;
+  }
+
+  recordQuerySignature(signature: string): void {
+    const now = Date.now();
+    const prev = this.recentQuerySignatures.get(signature);
+    if (prev !== undefined && now - prev < 1500) {
+      this.duplicateQueries += 1;
+    }
+    this.recentQuerySignatures.set(signature, now);
+    if (this.recentQuerySignatures.size > 500) {
+      const oldestKey = this.recentQuerySignatures.keys().next().value;
+      if (oldestKey) this.recentQuerySignatures.delete(oldestKey);
+    }
+  }
+
+  setActiveListeners(count: number): void {
+    this.activeListeners = Math.max(0, Math.round(count));
+  }
+
+  recordPayloadBytes(bytes: number): void {
+    if (bytes > 0) this.estimatedPayloadBytes += bytes;
+  }
+
   reset(): void {
     this.reads = 0;
     this.writes = 0;
     this.deletes = 0;
     this.transactionRetries = 0;
+    this.cacheHits = 0;
+    this.cacheMisses = 0;
+    this.duplicateQueries = 0;
+    this.activeListeners = 0;
+    this.estimatedPayloadBytes = 0;
+    this.recentQuerySignatures.clear();
     this.byOperation.clear();
     this.byTenant.clear();
     this.lastResetAt = new Date();
   }
 
   getReport(): QuotaReport {
-    const sparkDailyLimits = {
+    const cfg = getEnvConfig();
+    const detected = detectFirebasePlanModel();
+    const aiSharedQuotaDailyLimits = {
+      readUnits: cfg.spark.dailyReadLimit,
+      writeUnits: 40_000, // Official Enterprise AI Shared Quota write units/day
+      realtimeUpdateUnits: cfg.spark.dailyRealtimeUpdateLimit, // 50,000 official Enterprise RT units/day
+      deletes: cfg.spark.dailyDeleteLimit,
+      sharedStorageBytes: 1_073_741_824, // 1 GiB shared
+      monthlyEgressBytes: cfg.spark.monthlyEgressBytesLimit, // 10 GiB/month
+      readUnitTrancheBytes: 4096,
+      writeUnitTrancheBytes: 1024,
+    };
+    const sparkStandardDailyLimits = {
       reads: 50_000,
       writes: 20_000,
       deletes: 20_000,
       storageBytes: 1_073_741_824, // 1 GiB
+      monthlyEgressBytes: 10 * 1024 * 1024 * 1024, // 10 GiB/month
     };
+    const activeDailyLimits =
+      detected.detectedPlan === 'ai_shared_quota'
+        ? {
+            reads: aiSharedQuotaDailyLimits.readUnits,
+            writes: aiSharedQuotaDailyLimits.writeUnits,
+            deletes: aiSharedQuotaDailyLimits.deletes,
+            realtimeUpdates: aiSharedQuotaDailyLimits.realtimeUpdateUnits,
+            storageBytes: aiSharedQuotaDailyLimits.sharedStorageBytes,
+            monthlyEgressBytes: aiSharedQuotaDailyLimits.monthlyEgressBytes,
+          }
+        : {
+            reads: sparkStandardDailyLimits.reads,
+            writes: sparkStandardDailyLimits.writes,
+            deletes: sparkStandardDailyLimits.deletes,
+            realtimeUpdates: 50_000,
+            storageBytes: sparkStandardDailyLimits.storageBytes,
+            monthlyEgressBytes: sparkStandardDailyLimits.monthlyEgressBytes,
+          };
+
+    const sparkDailyLimits = { ...activeDailyLimits };
     const byOperation: Record<string, QuotaCounters> = {};
     for (const [k, v] of this.byOperation.entries()) byOperation[k] = { ...v };
     const byTenant: Record<string, QuotaCounters> = {};
     for (const [k, v] of this.byTenant.entries()) byTenant[k] = { ...v };
 
+    const totalCacheLookups = this.cacheHits + this.cacheMisses;
+    const realtimeUpdateUnits = 0; // Backend uses one-time reads only (zero persistent onSnapshot listeners)
+    const estimatedStorageBytes = Math.max(0, this.writes - this.deletes) * 720;
+    const estimatedEgressBytes = Math.max(0, this.reads) * 512;
+
+    const readPct = Number(((this.reads / activeDailyLimits.reads) * 100).toFixed(4));
+    const writePct = Number(((this.writes / activeDailyLimits.writes) * 100).toFixed(4));
+    const realtimePct = Number(
+      ((realtimeUpdateUnits / activeDailyLimits.realtimeUpdates) * 100).toFixed(4),
+    );
+    const deletePct = Number(((this.deletes / activeDailyLimits.deletes) * 100).toFixed(4));
+    const storagePct = Number(
+      ((estimatedStorageBytes / activeDailyLimits.storageBytes) * 100).toFixed(4),
+    );
+    const egressPct = Number(
+      ((estimatedEgressBytes / activeDailyLimits.monthlyEgressBytes) * 100).toFixed(4),
+    );
+
+    const monthlyProjection = {
+      estimatedMonthlyReads: this.reads * 30,
+      estimatedMonthlyWrites: this.writes * 30,
+      estimatedMonthlyDeletes: this.deletes * 30,
+      estimatedMonthlyEgressBytes: estimatedEgressBytes * 30,
+      estimatedMonthlyStorageBytes: estimatedStorageBytes * 30,
+      withinFreeTier:
+        this.reads <= activeDailyLimits.reads &&
+        this.writes <= activeDailyLimits.writes &&
+        this.deletes <= activeDailyLimits.deletes &&
+        estimatedEgressBytes * 30 <= activeDailyLimits.monthlyEgressBytes &&
+        estimatedStorageBytes * 30 <= activeDailyLimits.storageBytes,
+    };
+
+    const thresholds: QuotaAlertThreshold[] = [50, 70, 85, 95];
+    const metricEntries: Array<{
+      metric: QuotaInternalAlert['metric'];
+      label: string;
+      pct: number;
+    }> = [
+      { metric: 'readUnits', label: 'Leituras', pct: readPct },
+      { metric: 'writeUnits', label: 'Gravações', pct: writePct },
+      { metric: 'realtimeUpdateUnits', label: 'Atualização em tempo real', pct: realtimePct },
+      { metric: 'deletes', label: 'Exclusões', pct: deletePct },
+    ];
+    const alerts: QuotaInternalAlert[] = [];
+    let highestAlertThresholdPct: QuotaAlertThreshold | null = null;
+    for (const item of metricEntries) {
+      const crossed = thresholds.filter((t) => item.pct >= t);
+      if (crossed.length > 0) {
+        const top = crossed[crossed.length - 1];
+        if (highestAlertThresholdPct === null || top > highestAlertThresholdPct) {
+          highestAlertThresholdPct = top;
+        }
+        alerts.push({
+          metric: item.metric,
+          thresholdPct: top,
+          currentPct: item.pct,
+          severity: top >= 95 ? 'critical' : top >= 85 ? 'high' : top >= 70 ? 'warning' : 'info',
+          message: `Estimativa local de ${item.label} atingiu ${item.pct.toFixed(2)}% (limiar interno >= ${top}% do modelo ${detected.quotaLabel}).`,
+          externalNotificationSent: false,
+        });
+      }
+    }
+
     return {
+      quotaModel: detected.detectedPlan,
+      quotaLabel: detected.quotaLabel,
+      edition: detected.edition,
       reads: this.reads,
       writes: this.writes,
       deletes: this.deletes,
       transactionRetries: this.transactionRetries,
-      measurementMode: 'measured',
+      measurementMode: 'estimated',
+      realtimeUpdateUnits,
+      cacheHits: this.cacheHits,
+      cacheMisses: this.cacheMisses,
+      cacheHitRatePct:
+        totalCacheLookups > 0 ? Number(((this.cacheHits / totalCacheLookups) * 100).toFixed(2)) : 0,
+      duplicateQueries: this.duplicateQueries,
+      activeListeners: this.activeListeners,
+      estimatedPayloadBytes: this.estimatedPayloadBytes,
+      estimatedStorageBytes,
+      estimatedEgressBytes,
+      monthlyProjection,
+      activeDailyLimits,
       sparkDailyLimits,
+      sparkStandardDailyLimits,
+      aiSharedQuotaDailyLimits,
       sparkUsagePercent: {
-        reads: Number(((this.reads / sparkDailyLimits.reads) * 100).toFixed(4)),
-        writes: Number(((this.writes / sparkDailyLimits.writes) * 100).toFixed(4)),
-        deletes: Number(((this.deletes / sparkDailyLimits.deletes) * 100).toFixed(4)),
+        reads: readPct,
+        writes: writePct,
+        deletes: deletePct,
+        storage: storagePct,
+        egress: egressPct,
       },
+      aiSharedUsagePercent: {
+        readUnits: readPct,
+        writeUnits: writePct,
+        realtimeUpdateUnits: realtimePct,
+        deletes: deletePct,
+      },
+      telemetrySources: {
+        appLocalConsumption: 'estimated_app_local',
+        officialCloudQuota: 'unavailable_no_iam_monitoring',
+        sharedGroupAggregate: 'not_accessible_isolated_app',
+      },
+      alerts,
+      highestAlertThresholdPct,
+      sparkSafeForHomolog: readPct < 85 && writePct < 85 && deletePct < 85,
       byOperation,
       byTenant,
       lastResetAt: this.lastResetAt.toISOString(),
     };
+  }
+
+  projectSparkUsage(
+    shopCounts: number[] = [1, 5, 10, 15, 20, 25, 30, 50, 100],
+  ): SparkProjectionRow[] {
+    const cfg = getEnvConfig();
+    const dailyReadsPerShop = 1_450; // ~25 agendamentos, ~18 comandas/PDV, dashboard & caixa c/ cache
+    const dailyWritesPerShop = 290;  // criações/baixas + financialSummaries + auditoria
+    const dailyDeletesPerShop = 15;
+    const avgDocBytes = 720;
+
+    return shopCounts.map((shopCount) => {
+      const estimatedDailyReads = shopCount * dailyReadsPerShop;
+      const estimatedDailyWrites = shopCount * dailyWritesPerShop;
+      const estimatedDailyDeletes = shopCount * dailyDeletesPerShop;
+      const estimatedDailyEgressBytes = estimatedDailyReads * avgDocBytes;
+      const readUsagePctOfSpark = Number(
+        ((estimatedDailyReads / cfg.spark.dailyReadLimit) * 100).toFixed(2),
+      );
+      const writeUsagePctOfSpark = Number(
+        ((estimatedDailyWrites / cfg.spark.dailyWriteLimit) * 100).toFixed(2),
+      );
+      const withinSparkFreeTier =
+        estimatedDailyReads <= cfg.spark.dailyReadLimit &&
+        estimatedDailyWrites <= cfg.spark.dailyWriteLimit &&
+        estimatedDailyDeletes <= cfg.spark.dailyDeleteLimit &&
+        estimatedDailyEgressBytes * 30 <= cfg.spark.monthlyEgressBytesLimit;
+      const limitingFactor: SparkProjectionRow['limitingFactor'] =
+        readUsagePctOfSpark >= writeUsagePctOfSpark
+          ? readUsagePctOfSpark > 100
+            ? 'reads'
+            : 'none'
+          : writeUsagePctOfSpark > 100
+            ? 'writes'
+            : 'none';
+      const recommendation = withinSparkFreeTier
+        ? readUsagePctOfSpark >= 70 || writeUsagePctOfSpark >= 70
+          ? 'Operação viável no Spark; monitorar reads diários e manter cache ativo.'
+          : 'Confortável dentro da cota gratuita Spark.'
+        : 'Excede a cota diária do Spark gratuito; recomenda-se Blaze ou cache mais agressivo antes de escalar.';
+
+      return {
+        shopCount,
+        estimatedDailyReads,
+        estimatedDailyWrites,
+        estimatedDailyDeletes,
+        estimatedDailyEgressBytes,
+        readUsagePctOfSpark,
+        writeUsagePctOfSpark,
+        withinSparkFreeTier,
+        limitingFactor,
+        recommendation,
+        basis: 'estimated_model',
+      };
+    });
+  }
+}
+
+export class TenantScopedCache<T> {
+  private readonly store = new Map<string, { value: T; expiresAt: number; tenantId: number }>();
+  private readonly maxEntries: number;
+
+  constructor(
+    private readonly quota?: QuotaTracker,
+    maxEntries = 400,
+  ) {
+    this.maxEntries = maxEntries;
+  }
+
+  private buildKey(barbershopId: number, namespace: string, key: string): string {
+    return `shop:${barbershopId}:${namespace}:${key}`;
+  }
+
+  get(barbershopId: number, namespace: string, key: string): T | null {
+    const fullKey = this.buildKey(barbershopId, namespace, key);
+    const entry = this.store.get(fullKey);
+    if (!entry || entry.tenantId !== barbershopId || entry.expiresAt <= Date.now()) {
+      if (entry) this.store.delete(fullKey);
+      this.quota?.recordCacheMiss();
+      return null;
+    }
+    this.quota?.recordCacheHit();
+    return entry.value;
+  }
+
+  set(barbershopId: number, namespace: string, key: string, value: T, ttlMs = 30_000): void {
+    const fullKey = this.buildKey(barbershopId, namespace, key);
+    if (this.store.size >= this.maxEntries && !this.store.has(fullKey)) {
+      const oldest = this.store.keys().next().value;
+      if (oldest) this.store.delete(oldest);
+    }
+    this.store.set(fullKey, {
+      value,
+      expiresAt: Date.now() + ttlMs,
+      tenantId: barbershopId,
+    });
+  }
+
+  invalidateTenant(barbershopId: number, namespace?: string): void {
+    const prefix = namespace ? `shop:${barbershopId}:${namespace}:` : `shop:${barbershopId}:`;
+    for (const k of this.store.keys()) {
+      if (k.startsWith(prefix)) this.store.delete(k);
+    }
   }
 }
 
@@ -675,14 +1037,17 @@ export class AdminFirestoreDriver implements FirestoreDriver {
     };
   }
 
-  private wrapQuery(q: AdminQuery, colName: string, colPath: string): QueryLike {
+  private wrapQuery(q: AdminQuery, colName: string, colPath: string, sigParts: string[] = []): QueryLike {
     const tenant = extractTenantFromPath(colPath);
     return {
-      where: (field, op, value) => this.wrapQuery(q.where(field, op, value), colName, colPath),
-      orderBy: (field, direction = 'asc') => this.wrapQuery(q.orderBy(field, direction), colName, colPath),
-      limit: (n) => this.wrapQuery(q.limit(n), colName, colPath),
-      startAfter: (val) => this.wrapQuery(q.startAfter(val), colName, colPath),
+      where: (field, op, value) =>
+        this.wrapQuery(q.where(field, op, value), colName, colPath, [...sigParts, `${field}${op}${String(value)}`]),
+      orderBy: (field, direction = 'asc') =>
+        this.wrapQuery(q.orderBy(field, direction), colName, colPath, [...sigParts, `ord:${field}:${direction}`]),
+      limit: (n) => this.wrapQuery(q.limit(n), colName, colPath, [...sigParts, `lim:${n}`]),
+      startAfter: (val) => this.wrapQuery(q.startAfter(val), colName, colPath, [...sigParts, `cur:${String(val)}`]),
       get: async () => {
+        this.quota.recordQuerySignature(`${colPath}?${sigParts.join('&')}`);
         const snap = await q.get();
         this.quota.recordRead(Math.max(1, snap.size), `query:${colName}`, tenant);
         return {
@@ -794,7 +1159,6 @@ export class AdminFirestoreDriver implements FirestoreDriver {
   }
 }
 
-let cachedAdminApp: App | null = null;
 let cachedAdminDriver: AdminFirestoreDriver | null = null;
 let cachedEngineDriver: TransactionalFirestoreEngine | null = null;
 
@@ -815,39 +1179,27 @@ export function getHomologFirestoreDriver(options?: { forceEngine?: boolean }): 
   const cfg = getEnvConfig();
   if (cfg.firebase.usesEmulator || cfg.firebase.hasServiceAccountCredentials) {
     if (!cachedAdminDriver) {
-      const existing = getApps().find((a) => a.name === HOMOLOG_FIREBASE_APP_NAME);
-      if (existing) {
-        cachedAdminApp = existing;
-      } else if (cfg.firebase.hasServiceAccountCredentials) {
-        cachedAdminApp = initializeApp(
-          {
-            credential: cert({
-              projectId: cfg.firebase.projectId,
-              clientEmail: cfg.firebase.clientEmail,
-              privateKey: cfg.firebase.privateKey,
-            }),
-            projectId: cfg.firebase.projectId,
-          },
-          HOMOLOG_FIREBASE_APP_NAME,
-        );
-      } else {
-        cachedAdminApp = initializeApp(
-          {
-            projectId: cfg.firebase.projectId || 'ibarbear-homolog-emulator',
-          },
-          HOMOLOG_FIREBASE_APP_NAME,
-        );
-      }
-      const db =
-        cfg.firebase.databaseId && cfg.firebase.databaseId !== '(default)'
-          ? getFirestore(cachedAdminApp, cfg.firebase.databaseId)
-          : getFirestore(cachedAdminApp);
+      const targetProjectId =
+        cfg.firebase.projectId || (cfg.firebase.usesEmulator ? 'demo-ibarbear' : 'ibarbear');
+      const explicitDbId = cfg.firebase.databaseId || '(default)';
+      const allowDefault =
+        explicitDbId === '(default)' &&
+        (cfg.firebase.usesEmulator || targetProjectId === 'ibarbear');
+      // Delegate initialization to connection.ts (enforces strict "(default)" allowlist)
+      const { db } = getNamedFirestoreInstance({
+        requireOfficialMatch: false,
+        allowDefaultDatabase: allowDefault,
+        forbidEmulator: false,
+        overrideProjectId: targetProjectId,
+        overrideDatabaseId: explicitDbId,
+        appName: HOMOLOG_FIREBASE_APP_NAME,
+      });
       cachedAdminDriver = new AdminFirestoreDriver(db, cfg.firebase.usesEmulator);
     }
     return cachedAdminDriver;
   }
 
-  // Safe local fallback when neither Emulator nor Service Account is configured in non-prod
+  // Safe local simulation fallback ONLY when neither Emulator nor Service Account is configured in non-prod
   return getSharedTransactionalFirestoreEngine();
 }
 

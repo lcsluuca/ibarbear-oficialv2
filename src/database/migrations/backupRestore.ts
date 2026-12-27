@@ -45,7 +45,7 @@ export const GLOBAL_BACKUP_COLLECTIONS = [
 
 export interface FirestoreLogicalBackup {
   format: 'ibarbear-firestore-backup-v1';
-  appVersion: '4.0.0-beta.1';
+  appVersion: '4.0.0-beta.5';
   exportedAt: string;
   scope: 'full' | 'barbershop';
   barbershopId: number | null;
@@ -149,7 +149,7 @@ export async function exportFirestoreBackup(params: {
 
   const backup: FirestoreLogicalBackup = {
     format: 'ibarbear-firestore-backup-v1',
-    appVersion: '4.0.0-beta.1',
+    appVersion: '4.0.0-beta.5',
     exportedAt: new Date().toISOString(),
     scope: params.barbershopId ? 'barbershop' : 'full',
     barbershopId: params.barbershopId ?? null,

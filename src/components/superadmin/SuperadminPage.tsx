@@ -135,6 +135,120 @@ interface SystemHealthPayload {
   };
 }
 
+interface FirestoreQuotaPayload {
+  provider: string;
+  mode: string;
+  firebaseProjectId: string;
+  databaseId?: string;
+  region?: string;
+  edition?: string;
+  databaseMode?: string;
+  quotaModel?: string;
+  usesEmulator: boolean;
+  quota: {
+    quotaModel?: string;
+    quotaLabel?: string;
+    edition?: string;
+    reads: number;
+    writes: number;
+    deletes: number;
+    realtimeUpdateUnits?: number;
+    transactionRetries: number;
+    measurementMode: string;
+    cacheHits: number;
+    cacheMisses: number;
+    cacheHitRatePct: number;
+    duplicateQueries: number;
+    activeListeners: number;
+    estimatedPayloadBytes: number;
+    estimatedStorageBytes?: number;
+    estimatedEgressBytes?: number;
+    monthlyProjection?: {
+      estimatedMonthlyReads: number;
+      estimatedMonthlyWrites: number;
+      estimatedMonthlyDeletes: number;
+      estimatedMonthlyEgressBytes: number;
+      estimatedMonthlyStorageBytes: number;
+      withinFreeTier: boolean;
+    };
+    activeDailyLimits?: {
+      reads: number;
+      writes: number;
+      deletes: number;
+      realtimeUpdates: number;
+      storageBytes: number;
+      monthlyEgressBytes: number;
+    };
+    sparkDailyLimits: {
+      reads: number;
+      writes: number;
+      deletes: number;
+      realtimeUpdates?: number;
+      storageBytes: number;
+      monthlyEgressBytes: number;
+    };
+    sparkStandardDailyLimits?: {
+      reads: number;
+      writes: number;
+      deletes: number;
+      storageBytes: number;
+      monthlyEgressBytes: number;
+    };
+    aiSharedQuotaDailyLimits?: {
+      readUnits: number;
+      writeUnits: number;
+      realtimeUpdateUnits: number;
+      deletes: number;
+      sharedStorageBytes: number;
+      monthlyEgressBytes: number;
+      readUnitTrancheBytes: number;
+      writeUnitTrancheBytes: number;
+    };
+    sparkUsagePercent: {
+      reads: number;
+      writes: number;
+      deletes: number;
+      storage?: number;
+      egress?: number;
+    };
+    aiSharedUsagePercent?: {
+      readUnits: number;
+      writeUnits: number;
+      realtimeUpdateUnits: number;
+      deletes: number;
+    };
+    telemetrySources?: {
+      appLocalConsumption: string;
+      officialCloudQuota: string;
+      sharedGroupAggregate: string;
+    };
+    alerts?: {
+      metric: string;
+      thresholdPct: number;
+      currentPct: number;
+      severity: string;
+      message: string;
+      externalNotificationSent: boolean;
+    }[];
+    highestAlertThresholdPct?: number | null;
+    sparkSafeForHomolog: boolean;
+    byTenant?: Record<string, { reads: number; writes: number; deletes: number; transactionRetries: number }>;
+    lastResetAt: string;
+  };
+  projections: {
+    shopCount: number;
+    estimatedDailyReads: number;
+    estimatedDailyWrites: number;
+    estimatedDailyDeletes: number;
+    estimatedDailyEgressBytes: number;
+    readUsagePctOfSpark: number;
+    writeUsagePctOfSpark: number;
+    withinSparkFreeTier: boolean;
+    limitingFactor: string;
+    recommendation: string;
+  }[];
+}
+
 interface AdminAccountRow {
   id: number;
   email: string;
@@ -228,6 +342,8 @@ export function SuperadminPage({
 
   // Health & Accounts & MFA state (3.2.2)
   const [healthData, setHealthData] = useState<SystemHealthPayload | null>(null);
+  const [firestoreQuota, setFirestoreQuota] = useState<FirestoreQuotaPayload | null>(null);
+  const [resettingQuota, setResettingQuota] = useState(false);
   const [healthLoading, setHealthLoading] = useState(false);
   const [adminAccountsList, setAdminAccountsList] = useState<AdminAccountRow[]>([]);
   const [currentAdminProfile, setCurrentAdminProfile] = useState<{
@@ -299,7 +415,7 @@ export function SuperadminPage({
   const loadHealthAndAccounts = useCallback(async () => {
     setHealthLoading(true);
     try {
-      const [h, acc] = await Promise.all([
+      const [h, acc, q] = await Promise.all([
         apiRequest<SystemHealthPayload>('/api/superadmin/system-health', { useSuperadmin: true }),
         apiRequest<{
           currentAdmin: {
@@ -311,16 +427,36 @@ export function SuperadminPage({
           } | null;
           accounts: AdminAccountRow[];
         }>('/api/superadmin/accounts', { useSuperadmin: true }),
+        apiRequest<FirestoreQuotaPayload>('/api/superadmin/firestore/quota', {
+          useSuperadmin: true,
+        }).catch(() => null),
       ]);
       setHealthData(h);
       setCurrentAdminProfile(acc.currentAdmin);
       setAdminAccountsList(acc.accounts);
+      setFirestoreQuota(q);
     } catch (err) {
       onToast('error', err instanceof ApiError ? err.message : 'Erro ao carregar saúde do sistema.');
     } finally {
       setHealthLoading(false);
     }
   }, [onToast]);
+
+  const handleResetFirestoreQuota = useCallback(async () => {
+    setResettingQuota(true);
+    try {
+      await apiRequest('/api/superadmin/firestore/quota/reset', {
+        method: 'POST',
+        useSuperadmin: true,
+      });
+      await loadHealthAndAccounts();
+      onToast('success', 'Contadores de cota Firestore zerados.');
+    } catch (err) {
+      onToast('error', err instanceof ApiError ? err.message : 'Erro ao zerar contadores.');
+    } finally {
+      setResettingQuota(false);
+    }
+  }, [loadHealthAndAccounts, onToast]);
 
   const loadSystemLogs = useCallback(async () => {
     setLogsLoading(true);
@@ -1462,6 +1598,270 @@ export function SuperadminPage({
                     ))}
                   </div>
                 </section>
+
+                {/* Firestore Adaptive Quota & Cost Control (4.0.0-beta.5) */}
+                {firestoreQuota && (
+                  <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <h2 className="font-mono text-xs uppercase tracking-wider text-zinc-500">
+                          Cota Firestore — Modelo Detectado: {firestoreQuota.quota.quotaLabel || firestoreQuota.quotaModel || 'AI Shared Quota'} ({firestoreQuota.quota.edition || firestoreQuota.edition || 'Enterprise'})
+                        </h2>
+                        <p className="font-mono text-[11px] text-zinc-500">
+                          Provedor ativo: <strong className="text-zinc-900 dark:text-zinc-100">{firestoreQuota.provider}</strong>
+                          {' · '}Driver: <strong className="text-zinc-900 dark:text-zinc-100">{firestoreQuota.mode}</strong>
+                          {' · '}Projeto: <strong className="text-zinc-900 dark:text-zinc-100">{firestoreQuota.firebaseProjectId}</strong>
+                          {firestoreQuota.databaseId ? (
+                            <>
+                              {' · '}Banco: <strong className="text-zinc-900 dark:text-zinc-100">{firestoreQuota.databaseId}</strong>
+                            </>
+                          ) : null}
+                          {firestoreQuota.region ? ` (${firestoreQuota.region} · ${firestoreQuota.edition || 'Enterprise'} ${firestoreQuota.databaseMode || 'Native'})` : ''}
+                          {firestoreQuota.usesEmulator ? ' [emulador]' : ''}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={resettingQuota}
+                        onClick={() => void handleResetFirestoreQuota()}
+                        className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] font-mono text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        {resettingQuota ? 'Zerando...' : 'Zerar contadores locais'}
+                      </button>
+                    </div>
+
+                    {/* Provenance / honest separation notice */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px] font-mono">
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2 bg-zinc-50 dark:bg-zinc-950/40">
+                        <span className="text-zinc-500 block">Consumo exibido abaixo</span>
+                        <strong className="text-zinc-900 dark:text-zinc-100">Estimativa local da aplicação</strong>
+                      </div>
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2 bg-zinc-50 dark:bg-zinc-950/40">
+                        <span className="text-zinc-500 block">Cota oficial Google Cloud</span>
+                        <strong className="text-amber-700 dark:text-amber-400">Indisponível (sem IAM Monitoring)</strong>
+                      </div>
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2 bg-zinc-50 dark:bg-zinc-950/40">
+                        <span className="text-zinc-500 block">Modelo de plano ativo</span>
+                        <strong className="text-zinc-700 dark:text-zinc-300">
+                          {firestoreQuota.quota.quotaLabel || 'AI Shared Quota'} · sem serviços pagos ativados
+                        </strong>
+                      </div>
+                    </div>
+
+                    {/* Internal threshold alerts (50%, 70%, 85%, 95%) */}
+                    {firestoreQuota.quota.alerts && firestoreQuota.quota.alerts.length > 0 && (
+                      <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-1 text-[11px] font-mono text-amber-800 dark:text-amber-300">
+                        <p className="font-semibold">
+                          Alertas internos ativos (limiar máximo: {firestoreQuota.quota.highestAlertThresholdPct}%) — sem notificações externas
+                        </p>
+                        {firestoreQuota.quota.alerts.map((al) => (
+                          <p key={al.metric}>• {al.message}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs font-mono">
+                      {[
+                        {
+                          label: 'Leituras/dia',
+                          value: firestoreQuota.quota.reads.toLocaleString('pt-BR'),
+                          limit: (
+                            firestoreQuota.quota.activeDailyLimits?.reads ??
+                            firestoreQuota.quota.sparkDailyLimits.reads
+                          ).toLocaleString('pt-BR'),
+                          pct: firestoreQuota.quota.sparkUsagePercent.reads,
+                        },
+                        {
+                          label: 'Gravações/dia',
+                          value: firestoreQuota.quota.writes.toLocaleString('pt-BR'),
+                          limit: (
+                            firestoreQuota.quota.activeDailyLimits?.writes ??
+                            firestoreQuota.quota.sparkDailyLimits.writes
+                          ).toLocaleString('pt-BR'),
+                          pct: firestoreQuota.quota.sparkUsagePercent.writes,
+                        },
+                        {
+                          label: 'Exclusões/dia',
+                          value: firestoreQuota.quota.deletes.toLocaleString('pt-BR'),
+                          limit: (
+                            firestoreQuota.quota.activeDailyLimits?.deletes ??
+                            firestoreQuota.quota.sparkDailyLimits.deletes
+                          ).toLocaleString('pt-BR'),
+                          pct: firestoreQuota.quota.sparkUsagePercent.deletes,
+                        },
+                        {
+                          label: 'Armazenamento est.',
+                          value: `${((firestoreQuota.quota.estimatedStorageBytes ?? 0) / 1024).toFixed(1)} KB`,
+                          limit: '1 GiB',
+                          pct: firestoreQuota.quota.sparkUsagePercent.storage ?? 0,
+                        },
+                        {
+                          label: 'Transferência (egress)',
+                          value: `${((firestoreQuota.quota.estimatedEgressBytes ?? 0) / 1024).toFixed(1)} KB`,
+                          limit: '10 GiB/mês',
+                          pct: firestoreQuota.quota.sparkUsagePercent.egress ?? 0,
+                        },
+                      ].map((meter) => {
+                        const clamped = Math.min(100, Math.max(0, meter.pct));
+                        const barColor =
+                          meter.pct >= 95
+                            ? 'bg-red-600'
+                            : meter.pct >= 85
+                              ? 'bg-orange-500'
+                              : meter.pct >= 70
+                                ? 'bg-amber-500'
+                                : meter.pct >= 50
+                                  ? 'bg-yellow-500'
+                                  : 'bg-emerald-500';
+                        return (
+                          <div
+                            key={meter.label}
+                            className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-zinc-500">{meter.label}</span>
+                              <span className="font-semibold tabular-nums">
+                                {meter.pct.toFixed(2)}%
+                              </span>
+                            </div>
+                            <p className="text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                              {meter.value}{' '}
+                              <span className="text-[11px] font-normal text-zinc-500">
+                                / {meter.limit}
+                              </span>
+                            </p>
+                            <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                              <div className={`h-full ${barColor}`} style={{ width: `${clamped}%` }} />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Side-by-side reference: Spark Standard vs Blaze vs AI Shared Quota */}
+                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3 text-[11px] font-mono text-zinc-600 dark:text-zinc-400 space-y-1">
+                      <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        Comparativo de planos (estimativas locais vs limites oficiais)
+                      </p>
+                      <p>
+                        <strong>Spark Convencional (Standard gratuito):</strong> 50.000 reads/dia · 20.000 writes/dia · 20.000 deletes/dia · 1 GiB armazenamento · 10 GiB egresso/mês
+                      </p>
+                      <p>
+                        <strong>Blaze (Pay-as-you-go — não ativado):</strong> inclui a mesma cota gratuita diária do Spark e cobra apenas excedentes por operação/armazenamento/rede.
+                      </p>
+                      <p>
+                        <strong>AI Shared Quota (Enterprise Native — Banco Korte):</strong> 50.000 read units/dia · 40.000 write units/dia · 50.000 real-time update units/dia · 1 GiB compartilhado · 10 GiB egresso/mês
+                      </p>
+                      <p>
+                        <strong>Limiares de alerta interno:</strong> 50% (info) · 70% (aviso) · 85% (alto) · 95% (crítico)
+                      </p>
+                    </div>
+
+                    {/* Monthly projection & per-barbershop consumption */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px] font-mono">
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2">
+                        <span className="text-zinc-500 block">Projeção mensal (leituras)</span>
+                        <strong className="text-sm tabular-nums text-zinc-900 dark:text-zinc-100">
+                          {(firestoreQuota.quota.monthlyProjection?.estimatedMonthlyReads ?? firestoreQuota.quota.reads * 30).toLocaleString('pt-BR')}
+                        </strong>
+                      </div>
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2">
+                        <span className="text-zinc-500 block">Projeção mensal (gravações)</span>
+                        <strong className="text-sm tabular-nums text-zinc-900 dark:text-zinc-100">
+                          {(firestoreQuota.quota.monthlyProjection?.estimatedMonthlyWrites ?? firestoreQuota.quota.writes * 30).toLocaleString('pt-BR')}
+                        </strong>
+                      </div>
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2">
+                        <span className="text-zinc-500 block">Cache hit rate</span>
+                        <strong className="text-sm tabular-nums text-zinc-900 dark:text-zinc-100">
+                          {firestoreQuota.quota.cacheHitRatePct.toFixed(1)}%
+                        </strong>
+                      </div>
+                      <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2">
+                        <span className="text-zinc-500 block">Status local (85%)</span>
+                        <strong
+                          className={`text-sm ${
+                            firestoreQuota.quota.sparkSafeForHomolog
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-red-600 dark:text-red-400'
+                          }`}
+                        >
+                          {firestoreQuota.quota.sparkSafeForHomolog ? 'Seguro (<85%)' : 'Atenção'}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {firestoreQuota.quota.byTenant && Object.keys(firestoreQuota.quota.byTenant).length > 0 && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3 space-y-2">
+                        <p className="font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Consumo estimado por barbearia (tenant)
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[11px]">
+                          {Object.entries(firestoreQuota.quota.byTenant).slice(0, 9).map(([tenantKey, counts]) => (
+                            <div
+                              key={tenantKey}
+                              className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-1.5 flex items-center justify-between gap-2"
+                            >
+                              <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                                {tenantKey}
+                              </span>
+                              <span className="text-zinc-500 tabular-nums shrink-0">
+                                R:{counts.reads} · W:{counts.writes} · D:{counts.deletes}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse min-w-[640px] font-mono text-[11px]">
+                        <thead>
+                          <tr className="border-b border-zinc-200 dark:border-zinc-800 uppercase tracking-wider text-zinc-500">
+                            <th className="py-2 pr-3">Barbearias</th>
+                            <th className="py-2 px-3 text-right">Reads/dia</th>
+                            <th className="py-2 px-3 text-right">% Spark R</th>
+                            <th className="py-2 px-3 text-right">Writes/dia</th>
+                            <th className="py-2 px-3 text-right">% Spark W</th>
+                            <th className="py-2 pl-3">Spark Gratuito</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+                          {firestoreQuota.projections.map((row) => (
+                            <tr key={row.shopCount}>
+                              <td className="py-2 pr-3 font-semibold tabular-nums">
+                                {row.shopCount}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums">
+                                {row.estimatedDailyReads.toLocaleString('pt-BR')}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums">
+                                {row.readUsagePctOfSpark.toFixed(1)}%
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums">
+                                {row.estimatedDailyWrites.toLocaleString('pt-BR')}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums">
+                                {row.writeUsagePctOfSpark.toFixed(1)}%
+                              </td>
+                              <td className="py-2 pl-3">
+                                <span
+                                  className={
+                                    row.withinSparkFreeTier
+                                      ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                      : 'text-amber-600 dark:text-amber-400 font-semibold'
+                                  }
+                                >
+                                  {row.withinSparkFreeTier ? 'Dentro do limite' : `Excede (${row.limitingFactor})`}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                )}
 
                 {/* Superadmin MFA & Individual Accounts */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

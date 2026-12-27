@@ -42,11 +42,35 @@ export async function closeCommissionPayoutFirestoreAtomic(
     );
     const activeRegRef = driver.doc(`barbershops/${params.barbershopId}/settings/activeCashRegister`);
     const seqRef = driver.doc('systemSettings/sequences');
-    const [profSnap, activeRegSnap, seqSnap] = await tx.getAll(profRef, activeRegRef, seqRef);
+    const payoutsQuery = driver
+      .collection(`barbershops/${params.barbershopId}/commissions`)
+      .where('professionalId', '==', params.professionalId);
+    const [profSnap, activeRegSnap, seqSnap, existingPayoutsSnap] = await Promise.all([
+      tx.get(profRef),
+      tx.get(activeRegRef),
+      tx.get(seqRef),
+      tx.getQuery(payoutsQuery),
+    ]);
 
     if (!profSnap.exists) throw new NotFoundError('Profissional não encontrado.');
     const profData = profSnap.data()!;
     assertTenantOwnership(params.barbershopId, Number(profData['barbershopId']), 'profissional');
+
+    // Guard against double-paying already settled commission items inside the same transaction
+    if (params.itemIds.length > 0) {
+      const requestedSet = new Set(params.itemIds.map(String));
+      for (const doc of existingPayoutsSnap.docs) {
+        const d = doc.data();
+        if (!d || d['status'] === 'canceled') continue;
+        const paidItems = Array.isArray(d['itemIdsJson']) ? d['itemIdsJson'] : [];
+        const duplicate = paidItems.find((id) => requestedSet.has(String(id)));
+        if (duplicate !== undefined) {
+          throw new ConflictError(
+            `Duplicidade bloqueada: o item ${String(duplicate)} já foi pago no repasse ${String(d['code'] ?? doc.id)}.`,
+          );
+        }
+      }
+    }
 
     const activeRegisterId = activeRegSnap.exists
       ? Number(activeRegSnap.data()?.['cashRegisterId'] ?? 0) || null

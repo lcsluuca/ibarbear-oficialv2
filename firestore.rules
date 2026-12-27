@@ -154,6 +154,66 @@ service cloud.firestore {
         allow get: if isValidId(barbershopId) && isValidId(eventId) && false;
         allow list, create, update, delete: if false;
       }
+
+      match /teamMembers/{memberId} {
+        allow get: if isValidId(barbershopId) && isValidId(memberId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /commissionRules/{ruleId} {
+        allow get: if isValidId(barbershopId) && isValidId(ruleId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /cutPhotos/{photoId} {
+        allow get: if isValidId(barbershopId) && isValidId(photoId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /expenseCategories/{categoryId} {
+        allow get: if isValidId(barbershopId) && isValidId(categoryId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /financialEntries/{entryId} {
+        allow get: if isValidId(barbershopId) && isValidId(entryId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /giftCards/{giftCardId} {
+        allow get: if isValidId(barbershopId) && isValidId(giftCardId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /outboxEvents/{eventId} {
+        allow get: if isValidId(barbershopId) && isValidId(eventId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /commissionPayouts/{payoutId} {
+        allow get: if isValidId(barbershopId) && isValidId(payoutId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /financialGoals/{goalId} {
+        allow get: if isValidId(barbershopId) && isValidId(goalId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /integrityReports/{reportId} {
+        allow get: if isValidId(barbershopId) && isValidId(reportId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /subscriptionPayments/{paymentId} {
+        allow get: if isValidId(barbershopId) && isValidId(paymentId) && false;
+        allow list, create, update, delete: if false;
+      }
+
+      match /supportTickets/{ticketId} {
+        allow get: if isValidId(barbershopId) && isValidId(ticketId) && false;
+        allow list, create, update, delete: if false;
+      }
     }
 
     match /platformAdmins/{adminId} {
@@ -208,6 +268,26 @@ service cloud.firestore {
 
     match /uniqueConstraints/{constraintId} {
       allow get: if isValidId(constraintId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /systemSettings/{settingId} {
+      allow get: if isValidId(settingId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /platformConfig/{configId} {
+      allow get: if isValidId(configId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /rateLimits/{limitId} {
+      allow get: if isValidId(limitId) && false;
+      allow list, create, update, delete: if false;
+    }
+
+    match /webhookEvents/{eventId} {
+      allow get: if isValidId(eventId) && false;
       allow list, create, update, delete: if false;
     }
   }

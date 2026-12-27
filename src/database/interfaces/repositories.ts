@@ -16,6 +16,7 @@ import type {
   ProgressiveTier,
   WeeklySchedule,
 } from '../../types/index.ts';
+import type { FirestoreDriver } from '../providers/firestore/client.ts';
 
 export interface CursorPage<T> {
   items: T[];
@@ -378,8 +379,100 @@ export interface GiftCardEntity {
   createdAt: Date;
 }
 
+export type AuthTokenPurpose = 'verify_email' | 'reset_password' | 'change_email' | 'staff_invite';
+
+export interface AuthTokenEntity {
+  id: number;
+  legacyId?: number;
+  userId: number | null;
+  email: string;
+  purpose: AuthTokenPurpose;
+  tokenHash: string;
+  attempts: number;
+  maxAttempts: number;
+  metadataJson: Record<string, unknown> | null;
+  expiresAt: Date;
+  usedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface ClientNoteEntity {
+  id: number;
+  legacyId?: number;
+  barbershopId: number;
+  clientId: number;
+  userId: number | null;
+  authorName: string;
+  content: string;
+  createdAt: Date;
+}
+
+export interface ClientCutPhotoEntity {
+  id: number;
+  legacyId?: number;
+  barbershopId: number;
+  clientId: number;
+  appointmentId: number | null;
+  professionalId: number | null;
+  imageUrl: string | null;
+  imageData: string | null;
+  imageMimeType: string | null;
+  caption: string;
+  consentGranted: boolean;
+  isPrivate: boolean;
+  takenAt: string;
+  createdAt: Date;
+}
+
+export interface SupportTicketEntity {
+  id: number;
+  legacyId?: number;
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+  status: string;
+  createdAt: Date;
+}
+
+export interface PlatformConfigEntity {
+  id?: number;
+  key: string;
+  value: string;
+  updatedAt: Date;
+}
+
+export interface SystemLogEntity {
+  id: number;
+  correlationId: string;
+  level: string;
+  category: string;
+  route: string;
+  method: string;
+  statusCode: number | null;
+  durationMs: number | null;
+  message: string;
+  detailsJson: Record<string, unknown> | null;
+  barbershopId: number | null;
+  userId: number | null;
+  createdAt: Date;
+}
+
+export interface ClientErrorLogEntity {
+  id: number;
+  barbershopId: number | null;
+  userId: number | null;
+  severity: string;
+  correlationId: string;
+  route: string;
+  message: string;
+  stack: string;
+  userAgent: string;
+  createdAt: Date;
+}
+
 // ---------------------------------------------------------------------------
-// 19 REPOSITORY INTERFACES
+// 24 REPOSITORY INTERFACES
 // ---------------------------------------------------------------------------
 
 export interface UserRepository {
@@ -388,12 +481,22 @@ export interface UserRepository {
   findByEmail(email: string): Promise<UserEntity | null>;
   create(input: Omit<UserEntity, 'id' | 'createdAt'>): Promise<UserEntity>;
   update(id: number, patch: Partial<UserEntity>): Promise<UserEntity | null>;
+  upsertFromFirebase(input: {
+    uid: string;
+    email: string;
+    name: string;
+    emailVerified: boolean;
+    avatarUrl: string | null;
+    isAdmin: boolean;
+  }): Promise<UserEntity | null>;
+  incrementTokenVersion(id: number): Promise<number>;
 }
 
 export interface BarbershopRepository {
   findById(id: number): Promise<BarbershopEntity | null>;
   findBySlug(slug: string): Promise<BarbershopEntity | null>;
   findByOwner(ownerId: number): Promise<BarbershopEntity[]>;
+  findSandboxByParent(ownerId: number, parentShopId: number): Promise<BarbershopEntity | null>;
   listAll(page?: PaginationInput): Promise<CursorPage<BarbershopEntity>>;
   create(input: Omit<BarbershopEntity, 'id' | 'createdAt' | 'updatedAt'>): Promise<BarbershopEntity>;
   update(id: number, patch: Partial<BarbershopEntity>): Promise<BarbershopEntity | null>;
@@ -403,6 +506,7 @@ export interface TeamRepository {
   listByShop(barbershopId: number): Promise<TeamMemberEntity[]>;
   findActiveByUser(barbershopId: number, userId: number): Promise<TeamMemberEntity | null>;
   create(input: Omit<TeamMemberEntity, 'id' | 'createdAt'>): Promise<TeamMemberEntity>;
+  update(barbershopId: number, id: number, patch: Partial<TeamMemberEntity>): Promise<TeamMemberEntity | null>;
   deactivate(barbershopId: number, id: number): Promise<boolean>;
 }
 
@@ -412,6 +516,7 @@ export interface ClientRepository {
   findByNormalizedPhone(barbershopId: number, phone: string): Promise<ClientEntity | null>;
   create(input: Omit<ClientEntity, 'id' | 'createdAt' | 'updatedAt'>): Promise<ClientEntity>;
   update(barbershopId: number, id: number, patch: Partial<ClientEntity>): Promise<ClientEntity | null>;
+  remove(barbershopId: number, id: number): Promise<boolean>;
 }
 
 export interface ProfessionalRepository {
@@ -419,6 +524,7 @@ export interface ProfessionalRepository {
   findById(barbershopId: number, id: number): Promise<ProfessionalEntity | null>;
   create(input: Omit<ProfessionalEntity, 'id' | 'createdAt'>): Promise<ProfessionalEntity>;
   update(barbershopId: number, id: number, patch: Partial<ProfessionalEntity>): Promise<ProfessionalEntity | null>;
+  remove(barbershopId: number, id: number): Promise<boolean>;
 }
 
 export interface AppointmentRepository {
@@ -426,7 +532,9 @@ export interface AppointmentRepository {
     barbershopId: number,
     filters?: { date?: string; startDate?: string; endDate?: string; limit?: number; cursor?: string | null },
   ): Promise<CursorPage<AppointmentEntity>>;
+  listByClient(barbershopId: number, clientId: number): Promise<AppointmentEntity[]>;
   findById(barbershopId: number, id: number): Promise<AppointmentEntity | null>;
+  findByCode(barbershopId: number, code: string): Promise<AppointmentEntity | null>;
   createAtomic(params: {
     barbershopId: number;
     professionalId: number;
@@ -447,6 +555,7 @@ export interface AppointmentRepository {
     patch: Partial<AppointmentEntity>;
   }): Promise<AppointmentEntity | null>;
   updateStatus(barbershopId: number, id: number, patch: Partial<AppointmentEntity>): Promise<AppointmentEntity | null>;
+  remove(barbershopId: number, id: number): Promise<boolean>;
 }
 
 export interface ServiceRepository {
@@ -515,7 +624,9 @@ export interface FinancialRepository {
     barbershopId: number,
     input: Omit<ExpenseCategoryEntity, 'id' | 'barbershopId' | 'createdAt'>,
   ): Promise<ExpenseCategoryEntity>;
+  ensureDefaultCategories(barbershopId: number): Promise<void>;
   listEntries(barbershopId: number, kind?: 'payable' | 'receivable'): Promise<FinancialEntry[]>;
+  findEntryById(barbershopId: number, id: number): Promise<FinancialEntry | null>;
   createEntry(
     barbershopId: number,
     input: Omit<FinancialEntry, 'id' | 'barbershopId' | 'createdAt'>,
@@ -528,10 +639,12 @@ export interface FinancialRepository {
   ): Promise<FinancialGoalEntity>;
   deleteGoal(barbershopId: number, id: number): Promise<boolean>;
   listGiftCards(barbershopId: number): Promise<GiftCardEntity[]>;
+  findGiftCardByCode(barbershopId: number, code: string): Promise<GiftCardEntity | null>;
   createGiftCard(
     barbershopId: number,
     input: Omit<GiftCardEntity, 'id' | 'barbershopId' | 'createdAt'>,
   ): Promise<GiftCardEntity>;
+  updateGiftCard(barbershopId: number, id: number, patch: Partial<GiftCardEntity>): Promise<GiftCardEntity | null>;
 }
 
 export interface SubscriptionRepository {
@@ -541,6 +654,7 @@ export interface SubscriptionRepository {
   createPaymentIntent(
     input: Omit<SubscriptionPaymentEntity, 'id' | 'createdAt'>,
   ): Promise<SubscriptionPaymentEntity>;
+  updatePayment(id: number, patch: Partial<SubscriptionPaymentEntity>): Promise<SubscriptionPaymentEntity | null>;
 }
 
 export interface AuditRepository {
@@ -560,6 +674,8 @@ export interface SessionRepository {
   create(input: Omit<SessionEntity, 'createdAt' | 'lastSeenAt'>): Promise<SessionEntity>;
   findByJti(jti: string): Promise<SessionEntity | null>;
   listActiveByUser(userId: number): Promise<SessionEntity[]>;
+  listByUser(userId: number, limit?: number): Promise<SessionEntity[]>;
+  touchLastSeen(jti: string): Promise<void>;
   revokeByJti(jti: string, reason: string): Promise<void>;
   revokeAllForUser(userId: number, reason: string, exceptJti?: string): Promise<number>;
   revokeAllForAdmin(adminAccountId: number, reason: string): Promise<number>;
@@ -573,10 +689,73 @@ export interface SuperAdminRepository {
     input: Omit<AdminAccountEntity, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<AdminAccountEntity>;
   updateAccount(id: number, patch: Partial<AdminAccountEntity>): Promise<AdminAccountEntity | null>;
+  incrementTokenVersion(id: number): Promise<number>;
+}
+
+export interface AuthTokenRepository {
+  issue(params: {
+    userId?: number | null;
+    email: string;
+    purpose: AuthTokenPurpose;
+    tokenHash: string;
+    ttlMinutes: number;
+    maxAttempts: number;
+    metadataJson?: Record<string, unknown> | null;
+  }): Promise<AuthTokenEntity>;
+  verifyAndConsume(params: {
+    email?: string;
+    purpose: AuthTokenPurpose;
+    tokenHash: string;
+  }): Promise<{
+    valid: boolean;
+    reason?: 'not_found' | 'expired' | 'already_used' | 'max_attempts';
+    record?: AuthTokenEntity;
+  }>;
+}
+
+export interface CrmRepository {
+  listNotes(barbershopId: number, clientId: number): Promise<ClientNoteEntity[]>;
+  addNote(input: Omit<ClientNoteEntity, 'id' | 'createdAt'>): Promise<ClientNoteEntity>;
+  listCutPhotos(barbershopId: number, clientId: number): Promise<ClientCutPhotoEntity[]>;
+  findCutPhoto(barbershopId: number, photoId: number): Promise<ClientCutPhotoEntity | null>;
+  addCutPhoto(input: Omit<ClientCutPhotoEntity, 'id' | 'createdAt'>): Promise<ClientCutPhotoEntity>;
+  deleteCutPhoto(barbershopId: number, photoId: number): Promise<boolean>;
+}
+
+export interface SupportRepository {
+  createTicket(input: Omit<SupportTicketEntity, 'id' | 'createdAt'>): Promise<SupportTicketEntity>;
+  listTickets(limit?: number): Promise<SupportTicketEntity[]>;
+}
+
+export interface PlatformConfigRepository {
+  getValue(key: string): Promise<string | null>;
+  setValue(key: string, value: string): Promise<PlatformConfigEntity>;
+}
+
+export interface TelemetryRepository {
+  recordSystemLog(input: Omit<SystemLogEntity, 'id' | 'createdAt'>): Promise<SystemLogEntity>;
+  listSystemLogs(filters: {
+    level?: string;
+    category?: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<{ items: SystemLogEntity[]; total: number }>;
+  listRecentAlerts(sinceDate: Date, limit?: number): Promise<SystemLogEntity[]>;
+  recordClientError(input: Omit<ClientErrorLogEntity, 'id' | 'createdAt'>): Promise<ClientErrorLogEntity>;
+  listClientErrors(limit?: number): Promise<ClientErrorLogEntity[]>;
+  getHealthMetrics24h(): Promise<{
+    systemErrors24h: number;
+    clientErrors24h: number;
+    criticalLastHour: number;
+    activeSessions: number;
+    totalBarbershops: number;
+  }>;
 }
 
 export interface DatabaseContext {
   provider: 'postgres' | 'firestore';
+  readonly firestoreDriver?: FirestoreDriver;
   users: UserRepository;
   barbershops: BarbershopRepository;
   team: TeamRepository;
@@ -596,6 +775,11 @@ export interface DatabaseContext {
   integrity: IntegrityRepository;
   sessions: SessionRepository;
   superadmin: SuperAdminRepository;
+  authTokens: AuthTokenRepository;
+  crm: CrmRepository;
+  support: SupportRepository;
+  platformConfig: PlatformConfigRepository;
+  telemetry: TelemetryRepository;
 }
 
 export type { CashClosingAlert, DayKey, DiscountApprovalAudit, ProgressiveTier };

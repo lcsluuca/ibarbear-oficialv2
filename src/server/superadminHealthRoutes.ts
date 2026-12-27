@@ -1,20 +1,14 @@
 import crypto from 'node:crypto';
 import type { Express } from 'express';
 import QRCode from 'qrcode';
-import { and, desc, eq, gte, ilike, isNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { checkDatabaseHealth, db } from '../db/index.ts';
-import {
-  adminAccounts,
-  auditLogs,
-  barbershops,
-  clientErrorLogs,
-  platformConfig,
-  systemLogs,
-  userSessions,
-} from '../db/schema.ts';
+import { checkDatabaseHealth } from '../db/index.ts';
 import { getEnvConfig, getEnvironmentReadiness } from '../config/env.ts';
-import { checkFirestoreHealth } from '../database/providers/firestore/client.ts';
+import {
+  checkFirestoreHealth,
+  getHomologFirestoreDriver,
+} from '../database/providers/firestore/client.ts';
+import { getDatabaseContext } from '../database/repositories/factory.ts';
 import { logStructured, maskEmail } from '../lib/logger.ts';
 import {
   createPersistedSession,
@@ -98,21 +92,15 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
   app.get('/api/superadmin/status', async (_req, res) => {
     try {
       const currentCfg = getEnvConfig();
-      const [adminsCountRow, legacyRow] = await Promise.all([
-        db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(adminAccounts)
-          .where(eq(adminAccounts.isActive, true)),
-        db
-          .select({ id: platformConfig.id })
-          .from(platformConfig)
-          .where(eq(platformConfig.key, SUPERADMIN_HASH_KEY))
-          .limit(1),
+      const ctx = getDatabaseContext();
+      const [accounts, legacyHash] = await Promise.all([
+        ctx.superadmin.listAccounts(),
+        ctx.platformConfig.getValue(SUPERADMIN_HASH_KEY),
       ]);
 
-      const hasIndividualAdmins = (adminsCountRow[0]?.count ?? 0) > 0;
+      const hasIndividualAdmins = accounts.some((a) => a.isActive);
       const viaEnv = currentCfg.superadmin.passcodeConfigured;
-      const configured = hasIndividualAdmins || viaEnv || legacyRow.length > 0;
+      const configured = hasIndividualAdmins || viaEnv || Boolean(legacyHash);
 
       res.json({
         configured,
@@ -164,17 +152,13 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
           return;
         }
 
-        const existingAdmins = await db
-          .select({ id: adminAccounts.id })
-          .from(adminAccounts)
-          .limit(1);
-        const existingLegacy = await db
-          .select({ id: platformConfig.id })
-          .from(platformConfig)
-          .where(eq(platformConfig.key, SUPERADMIN_HASH_KEY))
-          .limit(1);
+        const ctx = getDatabaseContext();
+        const [existingAdmins, existingLegacy] = await Promise.all([
+          ctx.superadmin.listAccounts(),
+          ctx.platformConfig.getValue(SUPERADMIN_HASH_KEY),
+        ]);
 
-        if (existingAdmins.length > 0 || existingLegacy.length > 0) {
+        if (existingAdmins.length > 0 || existingLegacy) {
           res.status(409).json({
             error: 'Já existe uma conta administrativa configurada.',
           });
@@ -198,17 +182,20 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
         const email = (parsed.data.email || PRIMARY_ADMIN_EMAIL).toLowerCase();
         const passwordHash = await hashPassword(parsed.data.password);
 
-        const [createdAdmin] = await db
-          .insert(adminAccounts)
-          .values({
-            email,
-            name: parsed.data.name,
-            passwordHash,
-            role: 'global_admin',
-            mfaEnabled: false,
-            isActive: true,
-          })
-          .returning();
+        const createdAdmin = await ctx.superadmin.createAccount({
+          email,
+          name: parsed.data.name,
+          passwordHash,
+          role: 'global_admin',
+          mfaEnabled: false,
+          mfaSecretEnc: null,
+          mfaRecoveryHashesJson: [],
+          tokenVersion: 1,
+          failedAttempts: 0,
+          lockedUntil: null,
+          isActive: true,
+          lastLoginAt: null,
+        });
 
         const session = await createPersistedSession({
           uid: `superadmin:${createdAdmin.id}`,
@@ -219,14 +206,22 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
           req,
         });
 
-        await db.insert(auditLogs).values({
+        await ctx.audit.append({
+          barbershopId: null,
+          userId: null,
           actorName: createdAdmin.name,
           actorRole: createdAdmin.role,
           module: 'superadmin',
           action: 'superadmin.account_claimed_nonprod',
           entityType: 'admin_account',
           entityId: String(createdAdmin.id),
+          reason: null,
+          beforeJson: null,
           afterJson: { email: maskEmail(createdAdmin.email), role: createdAdmin.role },
+          detailsJson: null,
+          ipAddress: null,
+          userAgent: null,
+          isSandbox: false,
         });
 
         res.status(201).json({
@@ -269,15 +264,12 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
           return;
         }
 
+        const ctx = getDatabaseContext();
         const submittedEmail = parsed.data.email?.toLowerCase();
 
         // 1. Individual admin account login (preferred & auditable)
         if (submittedEmail) {
-          const [adminRow] = await db
-            .select()
-            .from(adminAccounts)
-            .where(eq(adminAccounts.email, submittedEmail))
-            .limit(1);
+          const adminRow = await ctx.superadmin.findByEmail(submittedEmail);
 
           if (!adminRow || !adminRow.isActive) {
             logStructured({
@@ -307,14 +299,10 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
             const nextAttempts = adminRow.failedAttempts + 1;
             const lockUntil =
               nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
-            await db
-              .update(adminAccounts)
-              .set({
-                failedAttempts: nextAttempts,
-                lockedUntil: lockUntil,
-                updatedAt: new Date(),
-              })
-              .where(eq(adminAccounts.id, adminRow.id));
+            await ctx.superadmin.updateAccount(adminRow.id, {
+              failedAttempts: nextAttempts,
+              lockedUntil: lockUntil,
+            });
 
             logStructured({
               level: 'warn',
@@ -371,22 +359,17 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
               const nextHashes = adminRow.mfaRecoveryHashesJson.filter(
                 (_, idx) => idx !== usedRecoveryIndex,
               );
-              await db
-                .update(adminAccounts)
-                .set({ mfaRecoveryHashesJson: nextHashes, updatedAt: new Date() })
-                .where(eq(adminAccounts.id, adminRow.id));
+              await ctx.superadmin.updateAccount(adminRow.id, {
+                mfaRecoveryHashesJson: nextHashes,
+              });
             }
           }
 
-          await db
-            .update(adminAccounts)
-            .set({
-              failedAttempts: 0,
-              lockedUntil: null,
-              lastLoginAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(eq(adminAccounts.id, adminRow.id));
+          await ctx.superadmin.updateAccount(adminRow.id, {
+            failedAttempts: 0,
+            lockedUntil: null,
+            lastLoginAt: new Date(),
+          });
 
           const session = await createPersistedSession({
             uid: `superadmin:${adminRow.id}`,
@@ -397,14 +380,22 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
             req,
           });
 
-          await db.insert(auditLogs).values({
+          await ctx.audit.append({
+            barbershopId: null,
+            userId: null,
             actorName: adminRow.name,
             actorRole: adminRow.role,
             module: 'superadmin',
             action: 'superadmin.login_succeeded',
             entityType: 'admin_account',
             entityId: String(adminRow.id),
+            reason: null,
+            beforeJson: null,
             afterJson: { mfaUsed: adminRow.mfaEnabled },
+            detailsJson: null,
+            ipAddress: null,
+            userAgent: null,
+            isSandbox: false,
           });
 
           res.json({
@@ -428,13 +419,9 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
           const b = Buffer.from(parsed.data.password);
           valid = a.length === b.length && crypto.timingSafeEqual(a, b);
         } else {
-          const [row] = await db
-            .select()
-            .from(platformConfig)
-            .where(eq(platformConfig.key, SUPERADMIN_HASH_KEY))
-            .limit(1);
-          if (row) {
-            valid = await verifyPassword(parsed.data.password, row.value);
+          const legacyHash = await ctx.platformConfig.getValue(SUPERADMIN_HASH_KEY);
+          if (legacyHash) {
+            valid = await verifyPassword(parsed.data.password, legacyHash);
           }
         }
 
@@ -457,13 +444,22 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
           req,
         });
 
-        await db.insert(auditLogs).values({
+        await ctx.audit.append({
+          barbershopId: null,
+          userId: null,
           actorName: 'Console Break-Glass',
           actorRole: 'superadmin',
           module: 'superadmin',
           action: 'superadmin.passcode_login',
           entityType: 'session',
           entityId: session.jti,
+          reason: null,
+          beforeJson: null,
+          afterJson: null,
+          detailsJson: null,
+          ipAddress: null,
+          userAgent: null,
+          isSandbox: false,
         });
 
         res.json({ token: session.token });
@@ -501,18 +497,27 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
           res.json({ ok: true, revokedCount: 1 });
           return;
         }
+        const ctx = getDatabaseContext();
         const revokedCount = await revokeAllAdminSessions(
           req.authAdmin.id,
           'superadmin_revoke_all',
         );
-        await db.insert(auditLogs).values({
+        await ctx.audit.append({
+          barbershopId: null,
+          userId: null,
           actorName: req.authAdmin.name,
           actorRole: req.authAdmin.role,
           module: 'superadmin',
           action: 'superadmin.sessions_revoked_all',
           entityType: 'admin_account',
           entityId: String(req.authAdmin.id),
+          reason: null,
+          beforeJson: null,
           afterJson: { revokedCount },
+          detailsJson: null,
+          ipAddress: null,
+          userAgent: null,
+          isSandbox: false,
         });
         res.json({ ok: true, revokedCount });
       } catch (err) {
@@ -530,24 +535,18 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
 
   app.get('/api/superadmin/accounts', requireSuperadmin, async (req: AuthRequest, res) => {
     try {
-      const list = await db
-        .select({
-          id: adminAccounts.id,
-          email: adminAccounts.email,
-          name: adminAccounts.name,
-          role: adminAccounts.role,
-          mfaEnabled: adminAccounts.mfaEnabled,
-          isActive: adminAccounts.isActive,
-          lastLoginAt: adminAccounts.lastLoginAt,
-          createdAt: adminAccounts.createdAt,
-        })
-        .from(adminAccounts)
-        .orderBy(adminAccounts.id);
+      const ctx = getDatabaseContext();
+      const list = await ctx.superadmin.listAccounts();
 
       res.json({
         currentAdmin: req.authAdmin ?? null,
         accounts: list.map((a) => ({
-          ...a,
+          id: a.id,
+          email: a.email,
+          name: a.name,
+          role: a.role,
+          mfaEnabled: a.mfaEnabled,
+          isActive: a.isActive,
           lastLoginAt: a.lastLoginAt ? a.lastLoginAt.toISOString() : null,
           createdAt: a.createdAt.toISOString(),
         })),
@@ -577,38 +576,46 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
         return;
       }
 
+      const ctx = getDatabaseContext();
       const email = parsed.data.email.toLowerCase();
-      const [existing] = await db
-        .select({ id: adminAccounts.id })
-        .from(adminAccounts)
-        .where(eq(adminAccounts.email, email))
-        .limit(1);
+      const existing = await ctx.superadmin.findByEmail(email);
       if (existing) {
         res.status(409).json({ error: 'Já existe um administrador com este e-mail.' });
         return;
       }
 
       const passwordHash = await hashPassword(parsed.data.password);
-      const [created] = await db
-        .insert(adminAccounts)
-        .values({
-          name: parsed.data.name,
-          email,
-          passwordHash,
-          role: parsed.data.role,
-          mfaEnabled: false,
-          isActive: true,
-        })
-        .returning();
+      const created = await ctx.superadmin.createAccount({
+        name: parsed.data.name,
+        email,
+        passwordHash,
+        role: parsed.data.role,
+        mfaEnabled: false,
+        mfaSecretEnc: null,
+        mfaRecoveryHashesJson: [],
+        tokenVersion: 1,
+        failedAttempts: 0,
+        lockedUntil: null,
+        isActive: true,
+        lastLoginAt: null,
+      });
 
-      await db.insert(auditLogs).values({
+      await ctx.audit.append({
+        barbershopId: null,
+        userId: null,
         actorName: req.authUser?.name || 'Superadmin',
         actorRole: req.authAdmin?.role || 'superadmin',
         module: 'superadmin',
         action: 'superadmin.account_created',
         entityType: 'admin_account',
         entityId: String(created.id),
+        reason: null,
+        beforeJson: null,
         afterJson: { email: maskEmail(created.email), role: created.role },
+        detailsJson: null,
+        ipAddress: null,
+        userAgent: null,
+        isSandbox: false,
       });
 
       res.status(201).json({
@@ -635,16 +642,17 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
         });
         return;
       }
+      const ctx = getDatabaseContext();
       const currentCfg = getEnvConfig();
       const secret = generateTotpSecret();
       const encrypted = encryptMfaSecret(secret, currentCfg.session.mfaEncryptionKey);
       const otpauthUri = buildOtpAuthUri('IBarbear Admin', req.authAdmin.email, secret);
       const qrDataUrl = await QRCode.toDataURL(otpauthUri);
 
-      await db
-        .update(adminAccounts)
-        .set({ mfaSecretEnc: encrypted, mfaEnabled: false, updatedAt: new Date() })
-        .where(eq(adminAccounts.id, req.authAdmin.id));
+      await ctx.superadmin.updateAccount(req.authAdmin.id, {
+        mfaSecretEnc: encrypted,
+        mfaEnabled: false,
+      });
 
       res.json({
         otpauthUri,
@@ -669,11 +677,8 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
         return;
       }
 
-      const [adminRow] = await db
-        .select()
-        .from(adminAccounts)
-        .where(eq(adminAccounts.id, req.authAdmin.id))
-        .limit(1);
+      const ctx = getDatabaseContext();
+      const adminRow = await ctx.superadmin.findById(req.authAdmin.id);
       if (!adminRow?.mfaSecretEnc) {
         res.status(400).json({ error: 'Inicie a configuração do MFA antes de confirmar.' });
         return;
@@ -688,22 +693,27 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
       const recoveryCodes = generateRecoveryCodes(6);
       const recoveryHashes = recoveryCodes.map((c) => hashSensitiveToken(c));
 
-      await db
-        .update(adminAccounts)
-        .set({
-          mfaEnabled: true,
-          mfaRecoveryHashesJson: recoveryHashes,
-          updatedAt: new Date(),
-        })
-        .where(eq(adminAccounts.id, adminRow.id));
+      await ctx.superadmin.updateAccount(adminRow.id, {
+        mfaEnabled: true,
+        mfaRecoveryHashesJson: recoveryHashes,
+      });
 
-      await db.insert(auditLogs).values({
+      await ctx.audit.append({
+        barbershopId: null,
+        userId: null,
         actorName: adminRow.name,
         actorRole: adminRow.role,
         module: 'superadmin',
         action: 'superadmin.mfa_enabled',
         entityType: 'admin_account',
         entityId: String(adminRow.id),
+        reason: null,
+        beforeJson: null,
+        afterJson: null,
+        detailsJson: null,
+        ipAddress: null,
+        userAgent: null,
+        isSandbox: false,
       });
 
       res.json({ ok: true, mfaEnabled: true, recoveryCodes });
@@ -718,39 +728,23 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
   app.get('/api/superadmin/system-health', requireSuperadmin, async (_req, res) => {
     try {
       const currentCfg = getEnvConfig();
-      const dbHealth = await checkDatabaseHealth(3000);
+      const ctx = getDatabaseContext();
       const readiness = getEnvironmentReadiness(currentCfg);
-      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const since1h = new Date(Date.now() - 60 * 60 * 1000);
-
-      const [sysErr24h, clientErr24h, critical1h, activeSessionsRow, shopCountRow] =
-        await Promise.all([
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(systemLogs)
-            .where(
-              and(
-                gte(systemLogs.createdAt, since24h),
-                or(eq(systemLogs.level, 'error'), eq(systemLogs.level, 'critical')),
-              ),
-            ),
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(clientErrorLogs)
-            .where(gte(clientErrorLogs.createdAt, since24h)),
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(systemLogs)
-            .where(and(gte(systemLogs.createdAt, since1h), eq(systemLogs.level, 'critical'))),
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(userSessions)
-            .where(and(isNull(userSessions.revokedAt), gte(userSessions.expiresAt, new Date()))),
-          db.select({ count: sql<number>`count(*)::int` }).from(barbershops),
-        ]);
 
       const firestoreHealth =
         !currentCfg.isProduction ? await checkFirestoreHealth(1500).catch(() => null) : null;
+
+      const dbHealth =
+        currentCfg.databaseProvider === 'firestore'
+          ? {
+              ok: Boolean(firestoreHealth?.ok),
+              latencyMs: firestoreHealth?.latencyMs ?? 0,
+              schemaOk: true,
+              missingTables: [] as string[],
+            }
+          : await checkDatabaseHealth(3000);
+
+      const metrics = await ctx.telemetry.getHealthMetrics24h();
 
       res.json({
         appVersion: currentCfg.appDisplayVersion,
@@ -784,12 +778,12 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
         },
         readiness,
         metrics: {
-          errors24h: (sysErr24h[0]?.count ?? 0) + (clientErr24h[0]?.count ?? 0),
-          systemErrors24h: sysErr24h[0]?.count ?? 0,
-          clientErrors24h: clientErr24h[0]?.count ?? 0,
-          criticalLastHour: critical1h[0]?.count ?? 0,
-          activeSessions: activeSessionsRow[0]?.count ?? 0,
-          totalBarbershops: shopCountRow[0]?.count ?? 0,
+          errors24h: metrics.systemErrors24h + metrics.clientErrors24h,
+          systemErrors24h: metrics.systemErrors24h,
+          clientErrors24h: metrics.clientErrors24h,
+          criticalLastHour: metrics.criticalLastHour,
+          activeSessions: metrics.activeSessions,
+          totalBarbershops: metrics.totalBarbershops,
         },
       });
     } catch {
@@ -805,59 +799,25 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
       const search = typeof req.query['search'] === 'string' ? req.query['search'].trim() : '';
       const page = Math.max(1, Number(req.query['page'] || 1));
       const pageSize = Math.min(50, Math.max(10, Number(req.query['pageSize'] || 20)));
-      const offset = (page - 1) * pageSize;
 
-      const conditions = [];
-      if (level && level !== 'all') conditions.push(eq(systemLogs.level, level));
-      if (category && category !== 'all') conditions.push(eq(systemLogs.category, category));
-      if (search) {
-        const pattern = `%${search}%`;
-        conditions.push(
-          or(
-            ilike(systemLogs.message, pattern),
-            ilike(systemLogs.route, pattern),
-            ilike(systemLogs.correlationId, pattern),
-          ),
-        );
-      }
-
-      const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
-
-      const [logs, totalRow, clientLogs, recentCritical] = await Promise.all([
-        db
-          .select()
-          .from(systemLogs)
-          .where(whereClause)
-          .orderBy(desc(systemLogs.createdAt))
-          .limit(pageSize)
-          .offset(offset),
-        db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(systemLogs)
-          .where(whereClause),
-        db
-          .select()
-          .from(clientErrorLogs)
-          .orderBy(desc(clientErrorLogs.createdAt))
-          .limit(20),
-        db
-          .select()
-          .from(systemLogs)
-          .where(
-            and(
-              gte(systemLogs.createdAt, new Date(Date.now() - 24 * 60 * 60 * 1000)),
-              or(eq(systemLogs.level, 'critical'), eq(systemLogs.level, 'error')),
-            ),
-          )
-          .orderBy(desc(systemLogs.createdAt))
-          .limit(8),
+      const ctx = getDatabaseContext();
+      const [logsResult, clientLogs, recentCritical] = await Promise.all([
+        ctx.telemetry.listSystemLogs({
+          level: level && level !== 'all' ? level : undefined,
+          category: category && category !== 'all' ? category : undefined,
+          search: search || undefined,
+          page,
+          pageSize,
+        }),
+        ctx.telemetry.listClientErrors(20),
+        ctx.telemetry.listRecentAlerts(new Date(Date.now() - 24 * 60 * 60 * 1000), 8),
       ]);
 
       res.json({
         page,
         pageSize,
-        total: totalRow[0]?.count ?? 0,
-        logs: logs.map((l) => ({
+        total: logsResult.total,
+        logs: logsResult.items.map((l) => ({
           ...l,
           createdAt: l.createdAt.toISOString(),
         })),
@@ -876,6 +836,78 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
       });
     } catch {
       res.status(500).json({ error: 'Erro ao consultar logs do sistema.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // FIRESTORE SPARK QUOTA TELEMETRY & PROJECTIONS (FASE 2 HOMOLOGAÇÃO)
+  // -------------------------------------------------------------------------
+  app.get('/api/superadmin/firestore/quota', requireSuperadmin, async (_req, res) => {
+    try {
+      const {
+        detectFirebasePlanModel,
+        OFFICIAL_FIREBASE_PROJECT_ID,
+        OFFICIAL_FIRESTORE_DATABASE_ID,
+        OFFICIAL_FIRESTORE_MODE,
+        OFFICIAL_FIRESTORE_REGION,
+      } = await import('../database/providers/firestore/connection.ts');
+      const currentCfg = getEnvConfig();
+      const driver = getHomologFirestoreDriver();
+      const quota = driver.quota.getReport();
+      const projections = driver.quota.projectSparkUsage([1, 5, 10, 15, 20, 25, 30, 50, 100]);
+      const detected = detectFirebasePlanModel();
+      const effectiveProjectId = currentCfg.firebase.projectId || OFFICIAL_FIREBASE_PROJECT_ID;
+      const effectiveDatabaseId = currentCfg.firebase.databaseId || OFFICIAL_FIRESTORE_DATABASE_ID;
+      const effectiveRegion =
+        currentCfg.firebase.region ||
+        (effectiveProjectId === OFFICIAL_FIREBASE_PROJECT_ID
+          ? OFFICIAL_FIRESTORE_REGION
+          : 'southamerica-east1');
+
+      res.json({
+        provider: currentCfg.databaseProvider,
+        mode: driver.mode,
+        firebaseProjectId: effectiveProjectId,
+        databaseId: effectiveDatabaseId,
+        region: effectiveRegion,
+        edition: detected.edition,
+        databaseMode: OFFICIAL_FIRESTORE_MODE,
+        quotaModel: detected.quotaLabel,
+        detectedPlan: detected.detectedPlan,
+        usesEmulator: currentCfg.firebase.usesEmulator,
+        quota,
+        projections,
+      });
+    } catch {
+      res.status(500).json({ error: 'Erro ao coletar métricas de cota Firestore.' });
+    }
+  });
+
+  app.post('/api/superadmin/firestore/quota/reset', requireSuperadmin, async (req: AuthRequest, res) => {
+    try {
+      const ctx = getDatabaseContext();
+      const driver = getHomologFirestoreDriver();
+      driver.quota.reset();
+      await ctx.audit.append({
+        barbershopId: null,
+        userId: null,
+        actorName: req.authUser?.name || 'Superadmin',
+        actorRole: req.authAdmin?.role || 'superadmin',
+        module: 'superadmin',
+        action: 'superadmin.firestore_quota_reset',
+        entityType: 'system',
+        entityId: 'firestore_quota',
+        reason: null,
+        beforeJson: null,
+        afterJson: { resetAt: new Date().toISOString() },
+        detailsJson: null,
+        ipAddress: null,
+        userAgent: null,
+        isSandbox: false,
+      });
+      res.json({ ok: true, quota: driver.quota.getReport() });
+    } catch {
+      res.status(500).json({ error: 'Erro ao zerar contadores de cota Firestore.' });
     }
   });
 }
