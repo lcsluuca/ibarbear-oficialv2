@@ -1,8 +1,5 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
-import { rateLimitBuckets } from '../db/schema.ts';
 import { getEnvConfig } from '../config/env.ts';
 import { logStructured, type CorrelatedRequest } from '../lib/logger.ts';
 import { getHomologFirestoreDriver } from '../database/providers/firestore/client.ts';
@@ -114,84 +111,11 @@ function consumeMemoryRateLimit(
   };
 }
 
-async function consumePostgresRateLimit(
-  bucketKey: string,
-  maxHits: number,
-  windowSeconds: number,
-  blockSeconds: number,
-): Promise<RateLimitOutcome> {
-  const now = new Date();
-  const nextResetAt = new Date(now.getTime() + windowSeconds * 1000);
-  const nextBlockedAt = new Date(now.getTime() + blockSeconds * 1000);
-
-  const result = await db.execute<{
-    hits: number;
-    reset_at: Date;
-    blocked_until: Date | null;
-  }>(sql`
-    INSERT INTO ${rateLimitBuckets} (bucket_key, hits, reset_at, blocked_until, updated_at)
-    VALUES (${bucketKey}, 1, ${nextResetAt}, NULL, ${now})
-    ON CONFLICT (bucket_key) DO UPDATE SET
-      hits = CASE
-        WHEN ${rateLimitBuckets.blockedUntil} IS NOT NULL AND ${rateLimitBuckets.blockedUntil} > ${now}
-          THEN ${rateLimitBuckets.hits} + 1
-        WHEN ${rateLimitBuckets.resetAt} <= ${now}
-          THEN 1
-        ELSE ${rateLimitBuckets.hits} + 1
-      END,
-      reset_at = CASE
-        WHEN ${rateLimitBuckets.resetAt} <= ${now} AND (${rateLimitBuckets.blockedUntil} IS NULL OR ${rateLimitBuckets.blockedUntil} <= ${now})
-          THEN ${nextResetAt}
-        ELSE ${rateLimitBuckets.resetAt}
-      END,
-      blocked_until = CASE
-        WHEN ${rateLimitBuckets.blockedUntil} IS NOT NULL AND ${rateLimitBuckets.blockedUntil} > ${now}
-          THEN ${rateLimitBuckets.blockedUntil}
-        WHEN (${rateLimitBuckets.resetAt} > ${now}) AND (${rateLimitBuckets.hits} + 1 > ${maxHits})
-          THEN ${nextBlockedAt}
-        WHEN ${rateLimitBuckets.resetAt} <= ${now}
-          THEN NULL
-        ELSE NULL
-      END,
-      updated_at = ${now}
-    RETURNING hits, reset_at, blocked_until
-  `);
-
-  const row = result.rows[0];
-  if (!row) {
-    return { allowed: true, hits: 1, remaining: Math.max(0, maxHits - 1), retryAfterSeconds: 0 };
-  }
-
-  const blockedUntilMs = row.blocked_until ? new Date(row.blocked_until).getTime() : null;
-  const resetAtMs = new Date(row.reset_at).getTime();
-  const nowMs = now.getTime();
-
-  if (blockedUntilMs && blockedUntilMs > nowMs) {
-    return {
-      allowed: false,
-      hits: Number(row.hits),
-      remaining: 0,
-      retryAfterSeconds: Math.max(1, Math.ceil((blockedUntilMs - nowMs) / 1000)),
-    };
-  }
-
-  if (Number(row.hits) > maxHits) {
-    return {
-      allowed: false,
-      hits: Number(row.hits),
-      remaining: 0,
-      retryAfterSeconds: Math.max(1, Math.ceil((resetAtMs - nowMs) / 1000)),
-    };
-  }
-
-  return {
-    allowed: true,
-    hits: Number(row.hits),
-    remaining: Math.max(0, maxHits - Number(row.hits)),
-    retryAfterSeconds: 0,
-  };
-}
-
+/**
+ * Distributed rate limiter backed exclusively by Firebase Firestore (4.0.0-beta.9).
+ * In-memory buckets are permitted ONLY in explicit test mode (APP_ENV=test + RATE_LIMIT_STORE=memory).
+ * Zero PostgreSQL dependencies and zero silent fallback to RAM.
+ */
 export async function checkRateLimit(
   policy: RateLimitPolicy,
   req: Request,
@@ -200,42 +124,18 @@ export async function checkRateLimit(
   const bucketKey = buildCompositeBucketKey(policy, req);
   const blockSeconds = policy.blockSeconds ?? policy.windowSeconds;
 
-  if (cfg.databaseProvider === 'firestore' && !cfg.isProduction && cfg.rateLimitStore !== 'memory') {
-    try {
-      const driver = getHomologFirestoreDriver();
-      return await consumeFirestoreRateLimit(
-        driver,
-        bucketKey,
-        policy.maxHits,
-        policy.windowSeconds,
-        blockSeconds,
-      );
-    } catch (err) {
-      console.warn(
-        `[rateLimit] Firestore rate-limit fallback para memória (${bucketKey}): ${err instanceof Error ? err.message : 'erro'}`,
-      );
-      return consumeMemoryRateLimit(bucketKey, policy.maxHits, policy.windowSeconds, blockSeconds);
-    }
-  }
-
-  const useMemory =
-    cfg.rateLimitStore === 'memory' || (cfg.rateLimitStore === 'auto' && !cfg.sql.host);
-
-  if (useMemory) {
+  if (cfg.isTest && cfg.rateLimitStore === 'memory') {
     return consumeMemoryRateLimit(bucketKey, policy.maxHits, policy.windowSeconds, blockSeconds);
   }
 
-  try {
-    return await consumePostgresRateLimit(
-      bucketKey,
-      policy.maxHits,
-      policy.windowSeconds,
-      blockSeconds,
-    );
-  } catch {
-    // Graceful fallback if DB is temporarily unreachable or table not yet created
-    return consumeMemoryRateLimit(bucketKey, policy.maxHits, policy.windowSeconds, blockSeconds);
-  }
+  const driver = getHomologFirestoreDriver();
+  return await consumeFirestoreRateLimit(
+    driver,
+    bucketKey,
+    policy.maxHits,
+    policy.windowSeconds,
+    blockSeconds,
+  );
 }
 
 export function createRateLimitMiddleware(policy: RateLimitPolicy) {

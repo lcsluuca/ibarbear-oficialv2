@@ -33,16 +33,14 @@ test('Env readiness flags missing critical variables in production without faili
   const prodIncomplete = loadEnvironmentConfig({
     NODE_ENV: 'production',
     APP_ENV: 'production',
-    SQL_HOST: '10.0.0.1',
-    SQL_DB_NAME: 'ibarbear',
-    SQL_USER: 'app',
-    SQL_PASSWORD: 'pw',
+    DATABASE_PROVIDER: 'firestore',
     MERCADOPAGO_ACCESS_TOKEN: 'TEST-123',
   });
   const readiness = getEnvironmentReadiness(prodIncomplete);
   assert.equal(prodIncomplete.superadmin.allowPublicClaim, false);
   assert.equal(prodIncomplete.mercadoPago.autoActivationAllowed, false);
   assert.equal(readiness.productionReady, false);
+  assert.ok(readiness.missingRequiredForProduction.some((m) => m.includes('ALLOW_PRODUCTION_FIRESTORE')));
   assert.ok(readiness.missingRequiredForProduction.some((m) => m.includes('SESSION_SIGNING_SECRET')));
   assert.ok(readiness.missingRequiredForProduction.some((m) => m.includes('MERCADOPAGO_WEBHOOK_SECRET')));
   assert.equal(readiness.features.publicSuperadminClaimBlocked, true);
@@ -51,14 +49,17 @@ test('Env readiness flags missing critical variables in production without faili
   const prodReady = loadEnvironmentConfig({
     NODE_ENV: 'production',
     APP_ENV: 'production',
-    APP_URL: 'https://app.ibarbear.com.br',
-    SQL_HOST: '10.0.0.1',
-    SQL_DB_NAME: 'ibarbear',
-    SQL_USER: 'app',
-    SQL_PASSWORD: 'pw',
+    DATABASE_PROVIDER: 'firestore',
+    ALLOW_PRODUCTION_FIRESTORE: 'true',
+    FIREBASE_PROJECT_ID: 'ibarbear',
+    FIRESTORE_DATABASE_ID: '(default)',
+    FIREBASE_CLIENT_EMAIL: 'svc@ibarbear.iam.gserviceaccount.com',
+    FIREBASE_PRIVATE_KEY: 'placeholder-test-value-not-a-real-key',
+    APP_URL: 'https://ibarbear.com',
     SESSION_SIGNING_SECRET: 'a-very-strong-production-secret-at-least-32-chars',
+    ADMIN_MFA_ENCRYPTION_KEY: 'an-independent-mfa-encryption-key-at-least-32-chars',
     SMTP_HOST: 'smtp.resend.com',
-    SMTP_FROM_EMAIL: 'no-reply@ibarbear.com.br',
+    SMTP_FROM_EMAIL: 'no-reply@ibarbear.com',
     MERCADOPAGO_ACCESS_TOKEN: 'APP_USR-123',
     MERCADOPAGO_WEBHOOK_SECRET: 'whsec-123456',
   });
@@ -66,6 +67,14 @@ test('Env readiness flags missing critical variables in production without faili
   assert.equal(readyState.productionReady, true);
   assert.equal(readyState.features.mercadoPagoWebhookAutoActivation, true);
   assert.equal(readyState.features.transactionalEmailMode, 'smtp');
+  assert.equal(readyState.features.productionReleaseGateOpen, true);
+
+  assert.throws(() =>
+    loadEnvironmentConfig({
+      APP_ENV: 'homologation',
+      DATABASE_PROVIDER: 'postgres',
+    }),
+  );
 });
 
 test('RFC 6238 TOTP generation, verification, encryption, and recovery codes', () => {

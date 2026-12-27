@@ -1,5 +1,5 @@
 /**
- * Canonical Firestore data model registry for iBarbear Studio 4.0.0-beta.5.
+ * Canonical Firestore data model registry for iBarbear Studio 4.0.0-beta.9.
  *
  * Pure static metadata only — NEVER creates empty or fictitious documents in Firestore.
  * Preserves existing repository paths (`activePath`) while explicitly documenting

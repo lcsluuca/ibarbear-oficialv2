@@ -46,7 +46,7 @@ async function main() {
       firebaseClient: readInstalledVersion('firebase'),
     },
     envPresence: {
-      DATABASE_PROVIDER: process.env['DATABASE_PROVIDER']?.trim() || 'postgres (default)',
+      DATABASE_PROVIDER: process.env['DATABASE_PROVIDER']?.trim() || 'firestore (exclusive)',
       APP_ENV: process.env['APP_ENV']?.trim() || 'development (default)',
       FIREBASE_PROJECT_ID: envProj || '(default->ibarbear)',
       FIRESTORE_DATABASE_ID: envDb || '(default->(default))',

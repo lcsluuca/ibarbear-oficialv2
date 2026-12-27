@@ -52,7 +52,7 @@ import {
   assertNoRawBase64Image,
   assertTenantOwnership,
 } from '../src/database/validators/databaseValidators.ts';
-import { DEFAULT_WEEKLY_SCHEDULE } from '../src/db/schema.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from '../src/database/shared/constants.ts';
 import { hashPassword, verifyPassword } from '../src/middleware/auth.ts';
 import {
   buildOtpAuthUri,
@@ -66,7 +66,8 @@ type CaseOutcomeStatus =
   | 'PASSED_EMULATOR'
   | 'EXECUTED_LOCAL_ACID'
   | 'FAILED'
-  | 'BLOCKED';
+  | 'BLOCKED'
+  | 'LEGACY_OPTIONAL';
 
 interface TestResult {
   id: string;
@@ -256,6 +257,11 @@ async function runCase(
     console.log(`[${status}] ${id} (${domain}) - ${title} :: ${detail}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('LEGACY_OPTIONAL:')) {
+      results.push({ id, domain, title, status: 'LEGACY_OPTIONAL', detail: msg });
+      console.log(`[LEGACY_OPTIONAL] ${id} (${domain}) - ${title} :: ${msg}`);
+      return;
+    }
     results.push({ id, domain, title, status: 'FAILED', detail: msg });
     console.error(`[FAILED] ${id} (${domain}) - ${title} :: ${msg}`);
   }
@@ -1283,16 +1289,9 @@ async function main() {
     }
   });
 
-  await runCase('CT-199', 'Migração', 'Reconciliação PG ↔ Firestore real (requer banco PG + alvo isolado)', async () => {
-    const testPgHost = process.env['SQL_HOST']?.trim() || process.env['TEST_POSTGRES_URL']?.trim();
-    if (!testPgHost) {
-      throw new Error('BLOCKED_NO_POSTGRES: Defina TEST_POSTGRES_URL ou SQL_HOST isolado para reconciliação real PG ↔ Firestore.');
-    }
-    const { reconcilePostgresAndFirestore } = await import('../src/database/migrations/reconciler.ts');
-    const report = await reconcilePostgresAndFirestore(driver, tA.shopId);
-    assert.ok(Array.isArray(report.metrics));
-    return `reconciliado (${report.metrics.length} métricas, orphans=${report.orphansDetected}, zeroDiff=${report.allMatchedZeroDiff})`;
-  }, { requiresEmulatorOrReal: true });
+  await runCase('CT-199', 'Migração (LEGADO OPCIONAL)', 'Reconciliação PG ↔ Firestore legada (estratégia atual: início limpo Firestore)', async () => {
+    throw new Error('LEGACY_OPTIONAL: Reconciliação PostgreSQL ↔ Firestore preservada em legacy/postgres/migrations/reconciler.ts (não obrigatória para início limpo Firestore-only).');
+  }, { requiresEmulatorOrReal: false });
 
   await runCase('CT-200', 'Cotas & Perf', 'Detecção Spark/Blaze/AI Shared, alertas 50/70/85/95% e allowlist (default) ibarbear', async () => {
     const regions = getRecommendedFirebaseRegions();
@@ -1362,10 +1361,11 @@ async function main() {
   const executedLocalAcid = results.filter((r) => r.status === 'EXECUTED_LOCAL_ACID').length;
   const failed = results.filter((r) => r.status === 'FAILED').length;
   const blocked = results.filter((r) => r.status === 'BLOCKED').length;
+  const legacyOptional = results.filter((r) => r.status === 'LEGACY_OPTIONAL').length;
 
   console.log('\n==============================================================');
   console.log(
-    `CT-141..CT-200 SUMMARY (mode=${useEmulator ? 'EMULATOR' : 'LOCAL_ACID_ONLY'}): TOTAL=${results.length} | PASSED_EMULATOR=${passedEmulator} | EXECUTED_LOCAL_ACID=${executedLocalAcid} | FAILED=${failed} | BLOCKED=${blocked}`,
+    `CT-141..CT-200 SUMMARY (mode=${useEmulator ? 'EMULATOR' : 'LOCAL_ACID_ONLY'}): TOTAL=${results.length} | PASSED_EMULATOR=${passedEmulator} | EXECUTED_LOCAL_ACID=${executedLocalAcid} | FAILED=${failed} | BLOCKED=${blocked} | LEGACY_OPTIONAL=${legacyOptional}`,
   );
   console.log('==============================================================');
 

@@ -2,28 +2,20 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 
 export type AppEnvironment = 'development' | 'test' | 'homologation' | 'production';
-export type DatabaseProviderName = 'postgres' | 'firestore';
+export type DatabaseProviderName = 'firestore';
 export type StorageProviderName = 'local' | 'external' | 'firebase';
 
-export const APP_VERSION = '4.0.0-beta.5';
-export const APP_DISPLAY_VERSION = `iBarbear Studio ${APP_VERSION} (Firebase Edition)`;
+export const APP_VERSION = '4.0.0-beta.9';
+export const APP_DISPLAY_VERSION = `iBarbear Studio ${APP_VERSION} (Firebase Exclusive)`;
 
 const rawEnvSchema = z.object({
   NODE_ENV: z.string().optional().default('development'),
   APP_ENV: z.string().optional(),
   PORT: z.coerce.number().int().positive().optional().default(3000),
   APP_URL: z.string().optional().default(''),
-
-  // PostgreSQL / Cloud SQL
-  SQL_HOST: z.string().optional().default(''),
-  SQL_PORT: z.coerce.number().int().positive().optional().default(5432),
-  SQL_DB_NAME: z.string().optional().default(''),
-  SQL_USER: z.string().optional().default(''),
-  SQL_PASSWORD: z.string().optional().default(''),
-  SQL_ADMIN_USER: z.string().optional().default(''),
-  SQL_ADMIN_PASSWORD: z.string().optional().default(''),
-  SQL_SSL: z.string().optional().default('false'),
-  SQL_SSL_REJECT_UNAUTHORIZED: z.string().optional().default('true'),
+  ALLOWED_ORIGINS: z.string().optional().default(''),
+  COOKIE_SAMESITE: z.enum(['auto', 'lax', 'none', 'strict']).optional().default('auto'),
+  SERVE_STATIC: z.string().optional().default('false'),
 
   // Sessions & Secrets
   SESSION_SIGNING_SECRET: z.string().optional().default(''),
@@ -32,10 +24,9 @@ const rawEnvSchema = z.object({
   ADMIN_MFA_ENCRYPTION_KEY: z.string().optional().default(''),
   STRICT_ENV_VALIDATION: z.string().optional().default('false'),
 
-  // Superadmin
+  // Superadmin (public claim permanently disabled in 4.0.0-beta.9)
   SUPERADMIN_PASSCODE: z.string().optional().default(''),
-  SUPERADMIN_ALLOW_PUBLIC_CLAIM: z.string().optional().default(''),
-  PRIMARY_ADMIN_EMAIL: z.string().optional().default('lchonesty0@gmail.com'),
+  PRIMARY_ADMIN_EMAIL: z.string().optional().default(''),
 
   // Email / SMTP
   EMAIL_PROVIDER: z.enum(['auto', 'smtp', 'sandbox']).optional().default('auto'),
@@ -44,7 +35,7 @@ const rawEnvSchema = z.object({
   SMTP_SECURE: z.string().optional().default('false'),
   SMTP_USER: z.string().optional().default(''),
   SMTP_PASSWORD: z.string().optional().default(''),
-  SMTP_FROM_NAME: z.string().optional().default('IBarbear Studio'),
+  SMTP_FROM_NAME: z.string().optional().default('iBarbear Studio'),
   SMTP_FROM_EMAIL: z.string().optional().default(''),
 
   // Mercado Pago
@@ -53,37 +44,38 @@ const rawEnvSchema = z.object({
   MERCADOPAGO_COLLECTOR_ID: z.string().optional().default(''),
   MERCADOPAGO_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().min(60).max(3600).optional().default(900),
 
-  // Rate limiting
-  RATE_LIMIT_STORE: z.enum(['auto', 'postgres', 'firestore', 'memory']).optional().default('auto'),
+  // Rate limiting (Firestore-only in runtime; memory allowed exclusively when APP_ENV=test)
+  RATE_LIMIT_STORE: z.enum(['auto', 'firestore', 'memory']).optional().default('firestore'),
 
-  // Database provider (Phase 1/2: postgres default; firestore allowed only in non-production)
-  DATABASE_PROVIDER: z.enum(['postgres', 'firestore']).optional().default('postgres'),
+  // Database provider — Firebase Firestore exclusive in 4.0.0-beta.9
+  DATABASE_PROVIDER: z.string().optional().default('firestore'),
 
-  // Firebase Firestore (supports both standalone Standard (default) and Enterprise named DBs)
+  // Production release gate (stays blocked until official homologation approval)
+  ALLOW_PRODUCTION_FIRESTORE: z.string().optional().default('false'),
+
+  // Firebase Firestore (official standalone project: ibarbear / (default) / southamerica-east1 / spark / standard)
   FIREBASE_PROJECT_ID: z.string().optional().default(''),
   FIREBASE_CLIENT_EMAIL: z.string().optional().default(''),
   FIREBASE_PRIVATE_KEY: z.string().optional().default(''),
   FIREBASE_DATABASE_ID: z.string().optional().default(''),
   FIRESTORE_DATABASE_ID: z.string().optional().default(''),
   FIRESTORE_EMULATOR_HOST: z.string().optional().default(''),
-  FIREBASE_PLAN_MODE: z.enum(['auto', 'spark', 'blaze', 'ai_shared_quota']).optional().default('auto'),
-  FIREBASE_EDITION: z.enum(['auto', 'standard', 'enterprise']).optional().default('auto'),
-  FIREBASE_REGION: z.string().optional().default(''),
+  FIREBASE_AUTH_EMULATOR_HOST: z.string().optional().default(''),
+  FIREBASE_PLAN_MODE: z.enum(['auto', 'spark', 'blaze', 'ai_shared_quota']).optional().default('spark'),
+  FIREBASE_EDITION: z.enum(['auto', 'standard', 'enterprise']).optional().default('standard'),
+  FIREBASE_REGION: z.string().optional().default('southamerica-east1'),
 
-  // Image Storage abstraction (Phase 1/2/3 avoids Base64 inside Firestore)
+  // Image Storage abstraction (avoids Base64 blobs inside Firestore)
   STORAGE_PROVIDER: z.enum(['local', 'external', 'firebase']).optional().default('local'),
   STORAGE_LOCAL_DIR: z.string().optional().default('./storage/uploads'),
   STORAGE_MAX_UPLOAD_BYTES: z.coerce.number().int().min(100_000).max(10 * 1024 * 1024).optional().default(5 * 1024 * 1024),
 
-  // Enterprise AI Shared Quota Monitoring (official defaults)
+  // Spark Quota Monitoring (local estimates vs official quotas)
   SPARK_DAILY_READ_LIMIT: z.coerce.number().int().positive().optional().default(50_000),
-  SPARK_DAILY_WRITE_LIMIT: z.coerce.number().int().positive().optional().default(40_000),
+  SPARK_DAILY_WRITE_LIMIT: z.coerce.number().int().positive().optional().default(20_000),
   SPARK_DAILY_DELETE_LIMIT: z.coerce.number().int().positive().optional().default(20_000),
   AI_SHARED_DAILY_REALTIME_LIMIT: z.coerce.number().int().positive().optional().default(50_000),
   SPARK_MONTHLY_EGRESS_BYTES_LIMIT: z.coerce.number().int().positive().optional().default(10 * 1024 * 1024 * 1024),
-
-  // Optional AI
-  GEMINI_API_KEY: z.string().optional().default(''),
 });
 
 export interface EnvironmentConfig {
@@ -96,28 +88,22 @@ export interface EnvironmentConfig {
   isHomologation: boolean;
   port: number;
   appUrl: string;
-  sql: {
-    host: string;
-    port: number;
-    database: string;
-    user: string;
-    password: string;
-    adminUser: string;
-    adminPassword: string;
-    sslEnabled: boolean;
-    sslRejectUnauthorized: boolean;
-  };
+  allowedOrigins: string[];
+  cookieSameSite: 'auto' | 'lax' | 'none' | 'strict';
+  serveStatic: boolean;
   session: {
     secretConfigured: boolean;
     secret: string;
     userTtlSeconds: number;
     superadminTtlSeconds: number;
+    mfaKeyConfigured: boolean;
+    mfaKeyMatchesSessionSecret: boolean;
     mfaEncryptionKey: string;
   };
   superadmin: {
     passcodeConfigured: boolean;
     passcode: string;
-    allowPublicClaim: boolean;
+    allowPublicClaim: false;
     primaryAdminEmail: string;
   };
   email: {
@@ -141,8 +127,9 @@ export interface EnvironmentConfig {
     webhookToleranceSeconds: number;
     autoActivationAllowed: boolean;
   };
-  rateLimitStore: 'auto' | 'postgres' | 'firestore' | 'memory';
+  rateLimitStore: 'auto' | 'firestore' | 'memory';
   databaseProvider: DatabaseProviderName;
+  allowProductionFirestore: boolean;
   firebase: {
     projectId: string;
     clientEmailConfigured: boolean;
@@ -151,11 +138,14 @@ export interface EnvironmentConfig {
     privateKey: string;
     databaseId: string;
     emulatorHost: string;
+    authEmulatorHost: string;
     planMode: 'auto' | 'spark' | 'blaze' | 'ai_shared_quota';
     edition: 'auto' | 'standard' | 'enterprise';
     region: string;
     hasServiceAccountCredentials: boolean;
+    hasApplicationDefaultCredentialsFile: boolean;
     usesEmulator: boolean;
+    inMemoryTestEnabled: boolean;
   };
   storage: {
     provider: StorageProviderName;
@@ -184,10 +174,12 @@ export interface EnvironmentReadiness {
     transactionalEmailMode: 'smtp' | 'sandbox_outbox' | 'unconfigured_blocked';
     mercadoPagoCheckout: boolean;
     mercadoPagoWebhookAutoActivation: boolean;
-    publicSuperadminClaimBlocked: boolean;
-    postgresRateLimiting: boolean;
+    publicSuperadminClaimBlocked: true;
+    firestoreRateLimiting: boolean;
+    firestoreConfigured: boolean;
     firestoreConfiguredForHomologation: boolean;
     firestoreEmulatorActive: boolean;
+    productionReleaseGateOpen: boolean;
   };
 }
 
@@ -199,11 +191,36 @@ function parseBool(val: string | undefined, defaultValue = false): boolean {
   return v === 'true' || v === '1' || v === 'yes' || v === 'require';
 }
 
+export function isImplicitCloudRunHomologation(
+  envObj: Record<string, string | undefined> = process.env,
+): boolean {
+  const rawAppEnv = (envObj['APP_ENV'] || '').trim().toLowerCase();
+  if (rawAppEnv) return false;
+  const rawNodeEnv = (envObj['NODE_ENV'] || 'development').trim().toLowerCase();
+  if (rawNodeEnv !== 'production' && rawNodeEnv !== 'prod') return false;
+  const isCloudRun = Boolean(envObj['K_SERVICE']?.trim() || envObj['K_REVISION']?.trim());
+  if (!isCloudRun) return false;
+  const allowProdExplicit = Boolean(envObj['ALLOW_PRODUCTION_FIRESTORE']?.trim());
+  if (allowProdExplicit) return false;
+  if (parseBool(envObj['STRICT_ENV_VALIDATION'], false)) return false;
+  return true;
+}
+
 export function resolveAppEnvironment(envObj: Record<string, string | undefined> = process.env): AppEnvironment {
-  const explicit = (envObj['APP_ENV'] || envObj['NODE_ENV'] || 'development').trim().toLowerCase();
+  const rawAppEnv = (envObj['APP_ENV'] || '').trim().toLowerCase();
+  if (!rawAppEnv && isImplicitCloudRunHomologation(envObj)) {
+    return 'homologation';
+  }
+  const explicit = rawAppEnv || (envObj['NODE_ENV'] || 'development').trim().toLowerCase();
   if (explicit === 'production' || explicit === 'prod') return 'production';
   if (explicit === 'test') return 'test';
   if (explicit === 'homologation' || explicit === 'staging' || explicit === 'homolog') return 'homologation';
+  if (explicit === 'development' || explicit === 'dev') return 'development';
+  if (rawAppEnv) {
+    throw new Error(
+      `APP_ENV inválido: "${rawAppEnv}". Valores permitidos: development | test | homologation | production.`,
+    );
+  }
   return 'development';
 }
 
@@ -211,8 +228,7 @@ function resolveNonProdFallbackSecret(envObj: Record<string, string | undefined>
   const configured = (envObj['SESSION_SIGNING_SECRET'] || '').trim();
   if (configured.length >= 32) return configured;
   if (!cachedDevFallbackSecret) {
-    // Stable within single dev/test process lifecycle without hardcoding a shared production secret
-    const seed = `${envObj['SQL_HOST'] || 'local'}:${envObj['SQL_DB_NAME'] || 'dev'}:${process.pid}`;
+    const seed = `${envObj['FIREBASE_PROJECT_ID'] || 'ibarbear'}:${process.pid}`;
     cachedDevFallbackSecret = crypto
       .createHmac('sha256', seed)
       .update(crypto.randomBytes(16))
@@ -225,6 +241,13 @@ export function loadEnvironmentConfig(
   envObj: Record<string, string | undefined> = process.env,
 ): EnvironmentConfig {
   const parsed = rawEnvSchema.parse(envObj);
+  const rawProvider = parsed.DATABASE_PROVIDER.trim().toLowerCase();
+  if (rawProvider && rawProvider !== 'firestore') {
+    throw new Error(
+      `DATABASE_PROVIDER="${rawProvider}" não é mais suportado no runtime do iBarbear Studio ${APP_VERSION}. O sistema utiliza exclusivamente Firebase Firestore (DATABASE_PROVIDER=firestore).`,
+    );
+  }
+
   const appEnv = resolveAppEnvironment(envObj);
   const isProduction = appEnv === 'production';
   const isTest = appEnv === 'test';
@@ -236,12 +259,17 @@ export function loadEnvironmentConfig(
   const sessionSecret = isProduction ? rawSessionSecret : resolveNonProdFallbackSecret(envObj);
 
   const mfaKeyRaw = parsed.ADMIN_MFA_ENCRYPTION_KEY.trim();
-  const mfaEncryptionKey =
-    mfaKeyRaw.length >= 32
+  const mfaKeyConfigured = mfaKeyRaw.length >= 32;
+  const mfaKeyMatchesSessionSecret = Boolean(
+    mfaKeyRaw && rawSessionSecret && mfaKeyRaw === rawSessionSecret,
+  );
+  const mfaEncryptionKey = isProduction
+    ? mfaKeyRaw
+    : mfaKeyConfigured && !mfaKeyMatchesSessionSecret
       ? mfaKeyRaw
       : crypto
           .createHash('sha256')
-          .update(sessionSecret || 'ibarbear-unconfigured-mfa')
+          .update(`mfa:${sessionSecret || 'ibarbear-nonprod-mfa'}`)
           .digest('hex');
 
   const smtpHost = parsed.SMTP_HOST.trim();
@@ -254,20 +282,16 @@ export function loadEnvironmentConfig(
   const mpWebhookSecret = parsed.MERCADOPAGO_WEBHOOK_SECRET.trim();
   const mpCollectorId = parsed.MERCADOPAGO_COLLECTOR_ID.trim();
 
-  // Public superadmin claim is ALWAYS forbidden in production
-  const allowPublicClaim = isProduction
-    ? false
-    : parsed.SUPERADMIN_ALLOW_PUBLIC_CLAIM.trim()
-      ? parseBool(parsed.SUPERADMIN_ALLOW_PUBLIC_CLAIM, true)
-      : true;
-
   const autoActivationAllowed = Boolean(mpToken) && (!isProduction || Boolean(mpWebhookSecret));
 
   const fbProjectId = parsed.FIREBASE_PROJECT_ID.trim();
   const fbClientEmail = parsed.FIREBASE_CLIENT_EMAIL.trim();
   const fbPrivateKey = parsed.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n').trim();
-  const fbDatabaseId = (parsed.FIRESTORE_DATABASE_ID.trim() || parsed.FIREBASE_DATABASE_ID.trim());
+  const fbDatabaseId = parsed.FIRESTORE_DATABASE_ID.trim() || parsed.FIREBASE_DATABASE_ID.trim();
   const fbEmulatorHost = parsed.FIRESTORE_EMULATOR_HOST.trim();
+  const fbAuthEmulatorHost = parsed.FIREBASE_AUTH_EMULATOR_HOST.trim();
+  const allowProductionFirestore = parseBool(parsed.ALLOW_PRODUCTION_FIRESTORE, false);
+  const inMemoryTestEnabled = parseBool(envObj['ALLOW_IN_MEMORY_FIRESTORE_TEST'], false);
 
   return {
     appVersion: APP_VERSION,
@@ -279,29 +303,25 @@ export function loadEnvironmentConfig(
     isHomologation,
     port: parsed.PORT,
     appUrl: parsed.APP_URL.trim().replace(/\/+$/, ''),
-    sql: {
-      host: parsed.SQL_HOST.trim(),
-      port: parsed.SQL_PORT,
-      database: parsed.SQL_DB_NAME.trim(),
-      user: parsed.SQL_USER.trim(),
-      password: parsed.SQL_PASSWORD,
-      adminUser: parsed.SQL_ADMIN_USER.trim(),
-      adminPassword: parsed.SQL_ADMIN_PASSWORD,
-      sslEnabled: parseBool(parsed.SQL_SSL, false),
-      sslRejectUnauthorized: parseBool(parsed.SQL_SSL_REJECT_UNAUTHORIZED, true),
-    },
+    allowedOrigins: parsed.ALLOWED_ORIGINS.split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean),
+    cookieSameSite: parsed.COOKIE_SAMESITE,
+    serveStatic: parseBool(parsed.SERVE_STATIC, false),
     session: {
       secretConfigured,
       secret: sessionSecret,
       userTtlSeconds: parsed.SESSION_TTL_SECONDS,
       superadminTtlSeconds: parsed.SUPERADMIN_SESSION_TTL_SECONDS,
+      mfaKeyConfigured,
+      mfaKeyMatchesSessionSecret,
       mfaEncryptionKey,
     },
     superadmin: {
       passcodeConfigured: Boolean(parsed.SUPERADMIN_PASSCODE.trim()),
       passcode: parsed.SUPERADMIN_PASSCODE.trim(),
-      allowPublicClaim,
-      primaryAdminEmail: parsed.PRIMARY_ADMIN_EMAIL.trim().toLowerCase() || 'lchonesty0@gmail.com',
+      allowPublicClaim: false,
+      primaryAdminEmail: parsed.PRIMARY_ADMIN_EMAIL.trim().toLowerCase(),
     },
     email: {
       providerMode: parsed.EMAIL_PROVIDER,
@@ -311,7 +331,7 @@ export function loadEnvironmentConfig(
       secure: parseBool(parsed.SMTP_SECURE, parsed.SMTP_PORT === 465),
       user: smtpUser,
       password: smtpPass,
-      fromName: parsed.SMTP_FROM_NAME.trim() || 'IBarbear Studio',
+      fromName: parsed.SMTP_FROM_NAME.trim() || 'iBarbear Studio',
       fromEmail: smtpFrom,
     },
     mercadoPago: {
@@ -325,7 +345,8 @@ export function loadEnvironmentConfig(
       autoActivationAllowed,
     },
     rateLimitStore: parsed.RATE_LIMIT_STORE,
-    databaseProvider: parsed.DATABASE_PROVIDER,
+    databaseProvider: 'firestore',
+    allowProductionFirestore,
     firebase: {
       projectId: fbProjectId,
       clientEmailConfigured: Boolean(fbClientEmail),
@@ -334,11 +355,14 @@ export function loadEnvironmentConfig(
       privateKey: fbPrivateKey,
       databaseId: fbDatabaseId,
       emulatorHost: fbEmulatorHost,
+      authEmulatorHost: fbAuthEmulatorHost,
       planMode: parsed.FIREBASE_PLAN_MODE,
       edition: parsed.FIREBASE_EDITION,
-      region: parsed.FIREBASE_REGION.trim(),
+      region: parsed.FIREBASE_REGION.trim() || 'southamerica-east1',
       hasServiceAccountCredentials: Boolean(fbProjectId && fbClientEmail && fbPrivateKey),
-      usesEmulator: Boolean(fbEmulatorHost),
+      hasApplicationDefaultCredentialsFile: Boolean(envObj['GOOGLE_APPLICATION_CREDENTIALS']?.trim()),
+      usesEmulator: Boolean(fbEmulatorHost || fbAuthEmulatorHost),
+      inMemoryTestEnabled,
     },
     storage: {
       provider: parsed.STORAGE_PROVIDER,
@@ -360,14 +384,59 @@ export function getEnvironmentReadiness(cfg: EnvironmentConfig = getEnvConfig())
   const missingRequiredForProduction: string[] = [];
   const warnings: string[] = [];
 
-  if (!cfg.sql.host || !cfg.sql.database || !cfg.sql.user || !cfg.sql.password) {
-    missingRequiredForProduction.push('SQL_HOST / SQL_DB_NAME / SQL_USER / SQL_PASSWORD');
+  const hasFirestoreAuth =
+    cfg.firebase.usesEmulator ||
+    cfg.firebase.hasServiceAccountCredentials ||
+    cfg.firebase.hasApplicationDefaultCredentialsFile;
+
+  if (!hasFirestoreAuth) {
+    if (cfg.isProduction) {
+      missingRequiredForProduction.push(
+        'GOOGLE_APPLICATION_CREDENTIALS ou FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY',
+      );
+    } else {
+      warnings.push(
+        'Credenciais Firebase ausentes (configure GOOGLE_APPLICATION_CREDENTIALS, FIREBASE_CLIENT_EMAIL+FIREBASE_PRIVATE_KEY ou FIRESTORE_EMULATOR_HOST).',
+      );
+    }
+  }
+  if (cfg.isProduction && cfg.firebase.usesEmulator) {
+    missingRequiredForProduction.push(
+      'Remover FIRESTORE_EMULATOR_HOST e FIREBASE_AUTH_EMULATOR_HOST em produção',
+    );
+  }
+  if (cfg.isProduction && cfg.firebase.inMemoryTestEnabled) {
+    missingRequiredForProduction.push('Remover ALLOW_IN_MEMORY_FIRESTORE_TEST em produção');
+  }
+  if (cfg.isProduction && cfg.firebase.projectId !== 'ibarbear') {
+    missingRequiredForProduction.push('FIREBASE_PROJECT_ID=ibarbear');
+  }
+  if (cfg.isProduction && cfg.firebase.databaseId !== '(default)') {
+    missingRequiredForProduction.push('FIRESTORE_DATABASE_ID=(default)');
+  }
+  if (cfg.isProduction && !cfg.allowProductionFirestore) {
+    missingRequiredForProduction.push('ALLOW_PRODUCTION_FIRESTORE=true (trava de homologação)');
   }
   if (!cfg.session.secretConfigured) {
     if (cfg.isProduction) {
       missingRequiredForProduction.push('SESSION_SIGNING_SECRET (>= 32 caracteres)');
     } else {
       warnings.push('SESSION_SIGNING_SECRET não definido: usando chave temporária exclusiva de desenvolvimento.');
+    }
+  }
+  if (!cfg.session.mfaKeyConfigured) {
+    if (cfg.isProduction) {
+      missingRequiredForProduction.push('ADMIN_MFA_ENCRYPTION_KEY (>= 32 caracteres)');
+    } else {
+      warnings.push('ADMIN_MFA_ENCRYPTION_KEY não definida: usando chave derivada exclusiva de não-produção.');
+    }
+  } else if (cfg.session.mfaKeyMatchesSessionSecret) {
+    if (cfg.isProduction) {
+      missingRequiredForProduction.push(
+        'ADMIN_MFA_ENCRYPTION_KEY deve ser independente de SESSION_SIGNING_SECRET',
+      );
+    } else {
+      warnings.push('ADMIN_MFA_ENCRYPTION_KEY não deve ser igual a SESSION_SIGNING_SECRET.');
     }
   }
   if (!cfg.appUrl) {
@@ -394,9 +463,6 @@ export function getEnvironmentReadiness(cfg: EnvironmentConfig = getEnvConfig())
   if (cfg.mercadoPago.accessTokenConfigured && !cfg.mercadoPago.collectorIdConfigured) {
     warnings.push('MERCADOPAGO_COLLECTOR_ID não configurado: validação explícita da conta recebedora pendente.');
   }
-  if (cfg.isProduction && !cfg.sql.sslEnabled) {
-    warnings.push('SQL_SSL não habilitado para produção (recomendado ativar TLS no PostgreSQL).');
-  }
 
   let transactionalEmailMode: 'smtp' | 'sandbox_outbox' | 'unconfigured_blocked' = 'sandbox_outbox';
   if (cfg.isTest || cfg.email.providerMode === 'sandbox') {
@@ -409,28 +475,25 @@ export function getEnvironmentReadiness(cfg: EnvironmentConfig = getEnvConfig())
     transactionalEmailMode = 'smtp';
   }
 
-  if (cfg.isProduction && cfg.databaseProvider === 'firestore') {
-    missingRequiredForProduction.push('DATABASE_PROVIDER=postgres (Fase 2 restringe Firestore à homologação)');
-  }
-
   return {
     appEnv: cfg.appEnv,
     appVersion: cfg.appVersion,
-    databaseProvider: cfg.databaseProvider,
+    databaseProvider: 'firestore',
     productionReady: missingRequiredForProduction.length === 0,
     missingRequiredForProduction,
     warnings,
     features: {
       persistentSessions: cfg.session.secretConfigured || !cfg.isProduction,
       transactionalEmailMode,
-      mercadoPagoCheckout: cfg.mercadoPago.accessTokenConfigured && (!cfg.isProduction || cfg.mercadoPago.webhookSecretConfigured),
+      mercadoPagoCheckout:
+        cfg.mercadoPago.accessTokenConfigured && (!cfg.isProduction || cfg.mercadoPago.webhookSecretConfigured),
       mercadoPagoWebhookAutoActivation: cfg.mercadoPago.autoActivationAllowed,
-      publicSuperadminClaimBlocked: !cfg.superadmin.allowPublicClaim,
-      postgresRateLimiting: cfg.rateLimitStore !== 'memory' && Boolean(cfg.sql.host),
-      firestoreConfiguredForHomologation:
-        !cfg.isProduction &&
-        (cfg.firebase.usesEmulator || cfg.firebase.hasServiceAccountCredentials || Boolean(cfg.firebase.projectId)),
+      publicSuperadminClaimBlocked: true,
+      firestoreRateLimiting: !(cfg.isTest && cfg.rateLimitStore === 'memory'),
+      firestoreConfigured: hasFirestoreAuth,
+      firestoreConfiguredForHomologation: !cfg.isProduction && hasFirestoreAuth,
       firestoreEmulatorActive: cfg.firebase.usesEmulator,
+      productionReleaseGateOpen: cfg.allowProductionFirestore,
     },
   };
 }
@@ -442,15 +505,58 @@ export function getEnvConfig(): EnvironmentConfig {
 export function assertStartupEnvironment(): EnvironmentConfig {
   const cfg = getEnvConfig();
   const readiness = getEnvironmentReadiness(cfg);
-  if (cfg.isProduction && cfg.databaseProvider === 'firestore') {
-    throw new Error(
-      'Fase 1 de migração restringe DATABASE_PROVIDER=firestore exclusivamente a ambientes de desenvolvimento e homologação.',
-    );
-  }
-  if (cfg.isProduction && cfg.strictEnvValidation && !readiness.productionReady) {
-    throw new Error(
-      `Configuração de produção incompleta. Variáveis ausentes: ${readiness.missingRequiredForProduction.join(', ')}`,
-    );
+  // Production ALWAYS blocks unauthorized or insecure startup — STRICT_ENV_VALIDATION=false CANNOT bypass it.
+  if (cfg.isProduction) {
+    if (!cfg.allowProductionFirestore) {
+      throw new Error(
+        'Produção bloqueada pela trava de segurança até a conclusão da homologação oficial do Firebase Firestore. Utilize APP_ENV=homologation durante a homologação ou defina ALLOW_PRODUCTION_FIRESTORE=true somente após aprovação.',
+      );
+    }
+    if (cfg.firebase.usesEmulator) {
+      throw new Error(
+        'Produção bloqueada: emuladores Firebase (FIRESTORE_EMULATOR_HOST / FIREBASE_AUTH_EMULATOR_HOST) são proibidos em produção.',
+      );
+    }
+    if (cfg.firebase.inMemoryTestEnabled) {
+      throw new Error(
+        'Produção bloqueada: banco em memória (ALLOW_IN_MEMORY_FIRESTORE_TEST) é proibido em produção.',
+      );
+    }
+    if (cfg.firebase.projectId !== 'ibarbear') {
+      throw new Error(
+        `Produção bloqueada: FIREBASE_PROJECT_ID inválido ("${cfg.firebase.projectId || '(vazio)'}"). Esperado exclusivamente "ibarbear".`,
+      );
+    }
+    if (cfg.firebase.databaseId !== '(default)') {
+      throw new Error(
+        `Produção bloqueada: FIRESTORE_DATABASE_ID inválido ("${cfg.firebase.databaseId || '(vazio)'}"). Esperado exclusivamente "(default)".`,
+      );
+    }
+    if (!cfg.firebase.hasServiceAccountCredentials && !cfg.firebase.hasApplicationDefaultCredentialsFile) {
+      throw new Error(
+        'Produção bloqueada: credenciais ausentes. Configure GOOGLE_APPLICATION_CREDENTIALS ou FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY.',
+      );
+    }
+    if (!cfg.session.secretConfigured) {
+      throw new Error(
+        'Produção bloqueada: SESSION_SIGNING_SECRET ausente ou menor que 32 caracteres.',
+      );
+    }
+    if (!cfg.session.mfaKeyConfigured) {
+      throw new Error(
+        'Produção bloqueada: ADMIN_MFA_ENCRYPTION_KEY ausente ou menor que 32 caracteres.',
+      );
+    }
+    if (cfg.session.mfaKeyMatchesSessionSecret) {
+      throw new Error(
+        'Produção bloqueada: ADMIN_MFA_ENCRYPTION_KEY não pode ser igual a SESSION_SIGNING_SECRET.',
+      );
+    }
+    if (!readiness.productionReady) {
+      throw new Error(
+        `Configuração de produção incompleta. Variáveis ausentes: ${readiness.missingRequiredForProduction.join(', ')}`,
+      );
+    }
   }
   return cfg;
 }

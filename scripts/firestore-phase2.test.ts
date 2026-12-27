@@ -6,6 +6,7 @@ import type { Express } from 'express';
 // Force pure Firestore mode before any server/config modules are imported.
 process.env['APP_ENV'] = 'test';
 process.env['DATABASE_PROVIDER'] = 'firestore';
+process.env['ALLOW_IN_MEMORY_FIRESTORE_TEST'] = 'true';
 process.env['RATE_LIMIT_STORE'] = 'firestore';
 process.env['SESSION_SIGNING_SECRET'] = 'phase2-test-signing-secret-must-be-at-least-32-chars!!';
 process.env['ADMIN_MFA_ENCRYPTION_KEY'] = 'phase2-test-mfa-encryption-key-at-least-32-chars!!';
@@ -78,16 +79,16 @@ after(async () => {
   }
 });
 
-describe('IBarbear Studio 4.0.0-beta.5 — Firestore HTTP Integration', () => {
-  it('1. health endpoints report firestore provider and version 4.0.0-beta.5 without leaking secrets', async () => {
+describe('IBarbear Studio 4.0.0-beta.9 — Firestore HTTP Integration', () => {
+  it('1. health endpoints report firestore provider and version 4.0.0-beta.9 without leaking secrets', async () => {
     const live = await api<{ status: string; version: string }>('/api/health/live');
     assert.equal(live.status, 200);
     assert.equal(live.data.status, 'ok');
-    assert.equal(live.data.version, '4.0.0-beta.5');
+    assert.equal(live.data.version, '4.0.0-beta.9');
 
     const ready = await api<{ status: string; version: string; databaseProvider: string }>('/api/health/ready');
     assert.equal(ready.status, 200);
-    assert.equal(ready.data.version, '4.0.0-beta.5');
+    assert.equal(ready.data.version, '4.0.0-beta.9');
     assert.equal(ready.data.databaseProvider, 'firestore');
     assert.equal(ready.rawText.includes('SESSION_SIGNING_SECRET'), false);
     assert.equal(ready.rawText.includes('FIREBASE_PRIVATE_KEY'), false);

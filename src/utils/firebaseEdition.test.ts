@@ -28,7 +28,7 @@ import {
   assertNoRawBase64Image,
   assertTenantOwnership,
 } from '../database/validators/databaseValidators.ts';
-import { DEFAULT_WEEKLY_SCHEDULE } from '../db/schema.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from '../database/shared/constants.ts';
 
 describe('iBarbear 4.0 Firebase Edition - Unit & Transaction Contracts', () => {
   it('validates integer cents, Base64 guard, cursor encoding, and tenant ownership', () => {

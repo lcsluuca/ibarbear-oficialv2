@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Express, RequestHandler, Response } from 'express';
 import { z } from 'zod';
-import { DEFAULT_WEEKLY_SCHEDULE } from '../db/schema.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from '../database/shared/constants.ts';
 import {
   createPersistedSession,
   setSessionCookie,

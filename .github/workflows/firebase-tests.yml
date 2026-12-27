@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   firebase-emulator-tests:
-    name: Auth + Firestore Emulators (Java 25 / demo-ibarbear) + CT-141..CT-200
+    name: Auth + Firestore Emulators (Node 24.24.0 / Java 25 / demo-ibarbear)
     runs-on: ubuntu-latest
     env:
       APP_ENV: test
@@ -22,28 +22,30 @@ jobs:
       FIREBASE_EDITION: standard
       REQUIRE_EMULATOR: 'true'
       SESSION_SIGNING_SECRET: ci-only-ephemeral-signing-secret-min-32-chars!!
-      ADMIN_MFA_ENCRYPTION_KEY: ci-only-ephemeral-mfa-key-minimum-32-chars!!
+      ADMIN_MFA_ENCRYPTION_KEY: ci-only-ephemeral-mfa-key-minimum-32-chars-sep!
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24.24.0
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.24.0'
           cache: 'npm'
 
-      - name: Setup Java JDK 25 (required by latest Firebase Emulator Suite)
+      - name: Setup Java JDK 25 (required by Firebase Emulator Suite)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '25'
 
-      - name: Verify Java runtime
-        run: java -version
+      - name: Verify runtimes
+        run: |
+          node -v
+          java -version
 
-      - name: Install dependencies
+      - name: Install dependencies (strict lockfile)
         run: npm ci
 
       - name: Lint TypeScript & Firestore Security Rules
@@ -54,15 +56,30 @@ jobs:
       - name: Run unit tests
         run: npm run test:unit
 
-      - name: Run Firebase Doctor (non-destructive)
-        run: npm run firebase:doctor
+      - name: Run adapter & production gate regression tests
+        run: |
+          npm run test:admin-query
+          npm run test:production-gate
+
+      - name: Run Firestore HTTP integration & empty-DB E2E tests
+        run: |
+          npm run test:phase2
+          npm run test:empty-firestore
 
       - name: Run CT-141..CT-200 inside official Auth + Firestore Emulators (demo-ibarbear)
         run: |
-          npx --yes firebase-tools@latest emulators:exec \
+          npx --yes firebase-tools@15.39.0 emulators:exec \
             --project demo-ibarbear \
             --only auth,firestore \
             "REQUIRE_EMULATOR=true FIREBASE_PROJECT_ID=demo-ibarbear FIRESTORE_DATABASE_ID='(default)' npm run test:ct141-200"
 
-      - name: Build frontend bundle
+      - name: Build frontend and Hostinger server bundle (dist/ + server.js)
         run: npm run build
+
+      - name: Smoke test compiled node server.js (Firestore-only, zero SQL_*, restart persistence)
+        run: |
+          env -u SQL_HOST -u SQL_PORT -u SQL_DB_NAME -u SQL_USER -u SQL_PASSWORD -u SQL_ADMIN_USER -u SQL_ADMIN_PASSWORD \
+            npx --yes firebase-tools@15.39.0 emulators:exec \
+              --project demo-ibarbear \
+              --only auth,firestore \
+              "node scripts/verify-emulator-server.mjs"

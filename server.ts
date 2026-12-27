@@ -4,9 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
-import { DEFAULT_WEEKLY_SCHEDULE } from './src/db/schema.ts';
+import { DEFAULT_WEEKLY_SCHEDULE } from './src/database/shared/constants.ts';
 import { DEMO_SLUG, ensureDemoTenant } from './src/db/demo-seed.ts';
 import {
   requireAuth,
@@ -16,6 +15,7 @@ import {
 import {
   assertStartupEnvironment,
   getEnvConfig,
+  isImplicitCloudRunHomologation,
 } from './src/config/env.ts';
 import {
   logStructured,
@@ -370,6 +370,11 @@ const weeklyScheduleSchema = z.object({
 
 export async function createApp(options?: { attachVite?: boolean; listen?: boolean }) {
   const startupCfg = assertStartupEnvironment();
+  if (isImplicitCloudRunHomologation(process.env)) {
+    console.warn(
+      '[startup] Cloud Run container detected without APP_ENV or ALLOW_PRODUCTION_FIRESTORE; running in homologation mode (health/live=200, health/ready reflects real Firestore connectivity). Set APP_ENV=production explicitly to enforce production gate.',
+    );
+  }
   const attachVite = options?.attachVite ?? true;
   const shouldListen = options?.listen ?? true;
 
@@ -378,10 +383,30 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   app.use(express.json({ limit: '1mb' }));
   app.use(requestCorrelationMiddleware);
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+
+    // Allowlisted CORS (never wildcard '*' on authenticated endpoints)
+    const origin = req.headers.origin;
+    if (origin && startupCfg.allowedOrigins.length > 0) {
+      const normalizedOrigin = origin.replace(/\/+$/, '');
+      if (startupCfg.allowedOrigins.includes(normalizedOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type,Authorization,X-Requested-With,X-Correlation-Id',
+        );
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      }
+    }
     next();
   });
 
@@ -2498,17 +2523,26 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   registerFinanceRoutes(app, { requireAuth, resolveTenant, recordAudit });
   registerStudio32Routes(app, { requireAuth, resolveTenant, recordAudit, loadWorkspace });
 
+  // Explicit JSON 404 for unknown API endpoints (never fall back to SPA HTML)
+  app.all(/^\/api(?:\/|$)/, (_req, res) => {
+    res.status(404).json({ error: 'Endpoint de API não encontrado.' });
+  });
+
   // -------------------------------------------------------------------------
   // VITE / STATIC SPA SERVING
   // -------------------------------------------------------------------------
+  const isCompiledJsEntry = Boolean(process.argv[1] && !process.argv[1].endsWith('.ts'));
+  const serveStaticMode = IS_PROD || isCompiledJsEntry || startupCfg.serveStatic;
+
   if (attachVite) {
-    if (IS_PROD) {
+    if (serveStaticMode) {
       const distDir = path.resolve(process.cwd(), 'dist');
       app.use(express.static(distDir, { index: false }));
-      app.get(/^(?!\/api\/).*/, (_req, res) => {
+      app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));
       });
     } else {
+      const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true, hmr: false, ws: false },
         appType: 'custom',
@@ -2531,7 +2565,7 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
         ],
       });
       app.use(vite.middlewares);
-      app.use(/^(?!\/api\/).*/, async (req, res, next) => {
+      app.use(/^(?!\/api(?:\/|$)).*/, async (req, res, next) => {
         try {
           const url = req.originalUrl;
           const template = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');

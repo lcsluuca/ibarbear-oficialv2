@@ -1599,7 +1599,7 @@ export function SuperadminPage({
                   </div>
                 </section>
 
-                {/* Firestore Adaptive Quota & Cost Control (4.0.0-beta.5) */}
+                {/* Firestore Adaptive Quota & Cost Control (4.0.0-beta.9) */}
                 {firestoreQuota && (
                   <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-5">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1750,7 +1750,7 @@ export function SuperadminPage({
                         <strong>Blaze (Pay-as-you-go — não ativado):</strong> inclui a mesma cota gratuita diária do Spark e cobra apenas excedentes por operação/armazenamento/rede.
                       </p>
                       <p>
-                        <strong>AI Shared Quota (Enterprise Native — Banco Korte):</strong> 50.000 read units/dia · 40.000 write units/dia · 50.000 real-time update units/dia · 1 GiB compartilhado · 10 GiB egresso/mês
+                        <strong>AI Shared Quota (Enterprise Native — Referência Legada):</strong> 50.000 read units/dia · 40.000 write units/dia · 50.000 real-time update units/dia · 1 GiB compartilhado · 10 GiB egresso/mês
                       </p>
                       <p>
                         <strong>Limiares de alerta interno:</strong> 50% (info) · 70% (aviso) · 85% (alto) · 95% (crítico)

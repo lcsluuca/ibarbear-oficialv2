@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
+  var _postgresDb: NodePgDatabase<typeof schema> | undefined;
 }
 
 export class PostgresAccessBlockedError extends Error {
@@ -54,7 +55,13 @@ function buildSslOption() {
   return undefined;
 }
 
-export const createPool = () => {
+/**
+ * Strictly lazy pool factory.
+ * NEVER creates a pg.Pool at module import time — guarantees zero SQL side effects
+ * and zero SQL_* requirements when DATABASE_PROVIDER=firestore.
+ */
+export const createPool = (): Pool => {
+  assertPostgresAllowed('createPool');
   if (!global._postgresPool) {
     const port = Number(process.env['SQL_PORT'] || 5432);
     global._postgresPool = new Pool({
@@ -75,16 +82,29 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const rawPool = createPool();
-const rawDb = drizzle(rawPool, { schema });
+function getLazyDb(): NodePgDatabase<typeof schema> {
+  assertPostgresAllowed('getLazyDb');
+  if (!global._postgresDb) {
+    global._postgresDb = drizzle(createPool(), { schema });
+  }
+  return global._postgresDb;
+}
 
-export const pool = new Proxy(rawPool, {
-  get(target, prop, receiver) {
-    if (prop === 'query' || prop === 'connect') {
+export function isPostgresPoolInitialized(): boolean {
+  return Boolean(global._postgresPool);
+}
+
+export const pool = new Proxy({} as Pool, {
+  get(_target, prop) {
+    if (prop === 'query' || prop === 'connect' || prop === 'end') {
       assertPostgresAllowed(`pool.${String(prop)}`);
+      if (prop === 'end' && !global._postgresPool) {
+        return async () => undefined;
+      }
     }
-    const val = Reflect.get(target, prop, receiver);
-    return typeof val === 'function' ? val.bind(target) : val;
+    const realPool = createPool();
+    const val = Reflect.get(realPool, prop, realPool);
+    return typeof val === 'function' ? val.bind(realPool) : val;
   },
 });
 
@@ -100,13 +120,14 @@ const PG_MUTATION_OR_QUERY_METHODS = new Set([
   'query',
 ]);
 
-export const db = new Proxy(rawDb, {
-  get(target, prop, receiver) {
+export const db = new Proxy({} as NodePgDatabase<typeof schema>, {
+  get(_target, prop) {
     if (typeof prop === 'string' && PG_MUTATION_OR_QUERY_METHODS.has(prop)) {
       assertPostgresAllowed(`db.${prop}`);
     }
-    const val = Reflect.get(target, prop, receiver);
-    return typeof val === 'function' ? val.bind(target) : val;
+    const realDb = getLazyDb();
+    const val = Reflect.get(realDb, prop, realDb);
+    return typeof val === 'function' ? val.bind(realDb) : val;
   },
 });
 
@@ -128,12 +149,14 @@ export async function checkDatabaseHealth(timeoutMs = 2500): Promise<{
   schemaOk: boolean;
   missingTables: string[];
 }> {
+  assertPostgresAllowed('checkDatabaseHealth');
   const started = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const realPool = createPool();
     const queryPromise = (async () => {
-      await rawPool.query('SELECT 1');
-      const tablesRes = await rawPool.query<{ table_name: string }>(
+      await realPool.query('SELECT 1');
+      const tablesRes = await realPool.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
       );
       const present = new Set(tablesRes.rows.map((r) => r.table_name));

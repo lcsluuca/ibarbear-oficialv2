@@ -282,6 +282,15 @@ export function parseCookieHeader(header: string | undefined): Record<string, st
   return out;
 }
 
+function resolveCookieAttributes(isHttps: boolean): string[] {
+  const mode = getEnvConfig().cookieSameSite;
+  if (!isHttps) return ['SameSite=Lax'];
+  if (mode === 'lax') return ['Secure', 'SameSite=Lax'];
+  if (mode === 'strict') return ['Secure', 'SameSite=Strict'];
+  // 'auto' or 'none': compatible with HTTPS cross-site embeds (AI Studio preview)
+  return ['Secure', 'SameSite=None', 'Partitioned'];
+}
+
 export function setSessionCookie(
   req: Request,
   res: Response,
@@ -294,23 +303,20 @@ export function setSessionCookie(
     'Path=/',
     'HttpOnly',
     `Max-Age=${ttlSeconds}`,
+    ...resolveCookieAttributes(isHttps),
   ];
-  if (isHttps) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 export function clearSessionCookie(req: Request, res: Response) {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
-  if (isHttps) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    ...resolveCookieAttributes(isHttps),
+  ];
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 

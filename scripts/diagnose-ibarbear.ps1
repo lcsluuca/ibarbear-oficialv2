@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Diagnóstico seguro (somente leitura) do iBarbear Studio 4.0.0-beta.5 contra
+  Diagnóstico seguro (somente leitura) do iBarbear Studio 4.0.0-beta.9 contra
   projects/ibarbear/databases/(default), usando Application Default Credentials (ADC).
 
 .SECURITY
@@ -13,7 +13,7 @@
 $ErrorActionPreference = "Stop"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  iBarbear Studio 4.0.0-beta.5 — Diagnóstico Seguro (RO)" -ForegroundColor Cyan
+Write-Host "  iBarbear Studio 4.0.0-beta.9 — Diagnóstico Seguro (RO)" -ForegroundColor Cyan
 Write-Host "  Alvo obrigatório: projects/ibarbear/databases/(default)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 

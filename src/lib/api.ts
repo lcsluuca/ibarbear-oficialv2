@@ -22,13 +22,15 @@ export function getSuperadminToken(): string | null {
 
 export async function getActiveBearerToken(): Promise<string | null> {
   if (memorySessionToken) return memorySessionToken;
-  try {
-    await auth.authStateReady();
-    if (auth.currentUser) {
-      return await auth.currentUser.getIdToken();
+  if (auth) {
+    try {
+      await auth.authStateReady();
+      if (auth.currentUser) {
+        return await auth.currentUser.getIdToken();
+      }
+    } catch {
+      // Ignore Firebase state errors when unauthenticated
     }
-  } catch {
-    // Ignore Firebase state errors when unauthenticated
   }
   return null;
 }

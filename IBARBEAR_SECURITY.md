@@ -1,41 +1,69 @@
-# iBarbear Studio 3.2.2 — Arquitetura de Segurança
+# iBarbear Studio 4.0.0-beta.8 — Documento de Segurança
 
-Este documento descreve os controles defensivos implementados na versão **3.2.2** do **iBarbear Studio**, mantendo compatibilidade integral com os dados de produção, ambiente Sandbox, Firebase Auth (Google Sign-In), PDV, estoque, central de integridade e console operacional.
+Este documento consolida as proteções ativas da arquitetura exclusiva **Firebase Firestore** na versão `4.0.0-beta.8`.
 
-## 1. Gestão de Sessões e Revogação Real
-- **Segredo persistente (`SESSION_SIGNING_SECRET`)**: Em `APP_ENV=production`, a inicialização estrita (`STRICT_ENV_VALIDATION=true`) falha fechado caso `SESSION_SIGNING_SECRET` tenha menos de 32 caracteres. Em desenvolvimento/teste, é gerada uma chave efêmera por processo sem hardcoded secrets no código.
-- **Persistência em banco (`user_sessions`)**: Cada sessão assinada (`kt.<payload>.<hmac>`) recebe um identificador único (`jti`) e versão (`tokenVersion`) persistidos na tabela `user_sessions` com `userAgent`, IP de origem e `expiresAt`.
-- **Validação ativa**: Todas as rotas protegidas validam assinatura HMAC, expiração, `revokedAt IS NULL`, `tokenVersion` atual do usuário/administrador e ausência de bloqueio (`lockedUntil`).
-- **Logout e revogação**:
-  - `POST /api/auth/logout`: revoga o `jti` imediatamente no banco e limpa o cookie `HttpOnly`.
-  - `GET /api/auth/sessions` e `DELETE /api/auth/sessions/:jti`: listam dispositivos conectados (IP mascarado) e revogam sessões individuais pelo painel **Segurança e sessões**.
-  - `POST /api/auth/sessions/revoke-all`: incrementa `users.token_version` e revoga todas as sessões anteriores (com opção `keepCurrent` que rotaciona a sessão atual).
-  - `POST /api/auth/reset-password` e `POST /api/auth/change-password`: incrementam `token_version` e encerram sessões anteriores automaticamente.
-- **Lockout temporário**: Após 5 tentativas consecutivas de senha inválida, a conta é bloqueada temporariamente por 15 minutos (`HTTP 423`) com envio de alerta de segurança.
-- **Compatibilidade Firebase Auth**: Tokens ID do Google/Firebase continuam validados com verificação de revogação (`verifyIdToken(token, true)`) e checagem de bloqueio da conta local.
+---
 
-## 2. E-mail Transacional e Tokens de Uso Único
-- **Armazenamento com hash SHA-256 (`auth_tokens`)**: Códigos de verificação de e-mail, tokens de redefinição de senha e tokens de alteração de e-mail nunca são persistidos em texto puro; apenas o hash SHA-256, expiração e contador de tentativas (`attempts`/`maxAttempts`) são gravados.
-- **Não vazamento em respostas públicas**: `POST /api/auth/register` e `POST /api/auth/resend-verification` não retornam `verificationCode` no corpo JSON.
-- **Não enumeração de contas**: `POST /api/auth/forgot-password` retorna mensagem uniforme (`HTTP 200`) independentemente da existência do e-mail.
-- **Isolamento de envio**: Em desenvolvimento, teste ou contexto Sandbox, os envios são retidos em caixa simulada isolada (`GET /api/sandbox/email-outbox`, bloqueada em produção). Em produção sem SMTP configurado, o serviço bloqueia o envio com `mode: 'unconfigured_blocked'` e registra evento `critical` em `system_logs`.
+## 1. Controles de Autenticação, Sessões e Privilégios
 
-## 3. Proteção do Console Superadministrador e MFA TOTP
-- **Contas individuais (`admin_accounts`)**: Suporte a operadores individuais (`global_admin` e `support_ops`) com trilha em `audit_logs` e bloqueio após falhas repetidas.
-- **Bloqueio do bootstrap público em produção**: `POST /api/superadmin/claim` responde `403 PUBLIC_CLAIM_DISABLED` quando `APP_ENV=production` ou `SUPERADMIN_ALLOW_PUBLIC_CLAIM=false`. O provisionamento em produção deve ser feito via CLI seguro (`npm run admin:provision`).
-- **MFA TOTP (RFC 6238)**: Implementado em `src/utils/totp.ts` com segredos criptografados em AES-256-GCM (`mfa_secret_enc`), QR Code via `/api/superadmin/mfa/setup`, ativação em `/api/superadmin/mfa/verify` e 6 códigos de recuperação de uso único armazenados como hash SHA-256.
+- **Sem claim público de Super Admin**: `POST /api/superadmin/claim` retorna permanentemente HTTP **`403`** (`PUBLIC_CLAIM_DISABLED`). O código legado de promoção pública foi removido.
+- **CLI exclusiva do proprietário (`scripts/provision-admin.ts`)**:
+  - Exige `--confirm-owner`, `--email`, `--name` e senha forte (sem senha padrão).
+  - Impede criação de administradores adicionais sem `--allow-additional`.
+  - Nunca eleva automaticamente um dono comum de barbearia.
+  - Suporta **MFA TOTP cifrado com AES-256-GCM** e códigos de recuperação.
+  - Registra auditoria imutável em `auditLogs`.
+- **Senhas e sessões**:
+  - Hash **scrypt** com salt individual (`crypto.scrypt` / comparação timing-safe).
+  - Sessões persistidas na coleção `sessions` com `jti` único, expiração e revogação individual ou global.
+  - Cookie `HttpOnly`, `SameSite=lax` (configurável), `Secure` em produção e token de sessão comum mantido apenas em memória no frontend.
+- **Rate limiting distribuído no Firestore**:
+  - `src/middleware/rateLimit.ts` usa exclusivamente a coleção `rateLimits` em homologação e produção (fallback em memória é bloqueado fora de `APP_ENV=test` + `RATE_LIMIT_STORE=memory`).
 
-## 4. Rate Limiting Multi-Instância
-- Implementado em `src/middleware/rateLimit.ts` com armazenamento atômico no PostgreSQL (`rate_limit_buckets`) e fallback em memória quando configurado ou sem banco.
-- Utiliza chave composta (`SHA-256(IP) + identificador normalizado da conta/slug/telefone`) para mitigar ataques de força bruta evitando bloqueio cruzado indevido entre clientes sob o mesmo NAT.
-- Aplicado em login, cadastro, recuperação de senha, verificação de e-mail, autenticação superadmin, agendamento público (`POST /api/public/:slug/appointments`) e checkout (`POST /api/subscription/checkout`).
+---
 
-## 5. Blindagem do Webhook Mercado Pago
-- **Fail-closed em produção**: Sem `MERCADOPAGO_WEBHOOK_SECRET`, `POST /api/webhooks/mercadopago` rejeita com `HTTP 503` e registra log `critical`.
-- **Assinatura HMAC + janela anti-replay**: Validação do header `x-signature` (`ts`, `v1`) sobre o manifesto oficial (`id:<dataId>;request-id:<requestId>;ts:<ts>;`) com tolerância configurável (`MERCADOPAGO_WEBHOOK_TOLERANCE_SECONDS`, padrão `900s`).
-- **Conferência autoritativa**: Consulta direta à API do Mercado Pago e validação estrita (`validateMercadoPagoPaymentMatch`) de moeda `BRL`, valor recebido `>=` valor esperado da assinatura, `MERCADOPAGO_COLLECTOR_ID` (quando configurado), lock transacional `FOR UPDATE`, idempotência para pagamentos já aprovados e proteção contra eventos fora de ordem.
+## 2. Isolamento Multi-Tenant e Autorização
 
-## 6. Observabilidade, Logs Estruturados e Correlação
-- Toda requisição recebe/propaga `X-Request-Id` (`req.correlationId`).
-- `src/lib/logger.ts` mascara e-mails (`ma***@dominio`) e redige tokens (`Bearer [REDACTED]`, `kt.[REDACTED]`), senhas e segredos antes de gravar em `stdout` JSON e na tabela `system_logs`.
-- Erros de renderização do frontend enviam `severity: 'critical'` e `correlationId` para `POST /api/diagnostics/client-error` com sanitização prévia.
+- Todas as coleções de domínio vivem sob `barbershops/{barbershopId}/*`.
+- `assertTenantOwnership()` bloqueia qualquer tentativa de acesso ou spoofing cross-tenant (`TenantIsolationError`).
+- Verificações RBAC por papel (`owner`, `manager`, `financial`, `auditor`, `reception`, `barber`) em todas as rotas financeiras, de equipe, estoque e auditoria.
+- Ambiente **Sandbox** isolado em `barbershopId` distinto, sem jamais alterar registros da loja real.
+
+---
+
+## 3. Integridade Financeira e Concorrência
+
+- **Centavos inteiros obrigatórios** (`assertIntegerCents`) em preços, comissões, descontos, pagamentos, trocos, estornos e saldo de vale-presente.
+- **Transações atômicas Firestore** (`runTransaction`):
+  - Agendamentos (`slotReservations` impede double-booking concorrente).
+  - Baixa e ajuste de estoque (nunca permite saldo negativo).
+  - Caixa (impede dois caixas abertos simultaneamente; exige justificativa em divergência).
+  - PDV com `idempotencyKey` (impede cobrança duplicada).
+  - Repasse de comissões (bloqueia duplo pagamento de um mesmo item).
+  - Webhook Mercado Pago (idempotente + guarda monotônica — `pending` nunca regride `approved`).
+- **Auditoria imutável**: alterações críticas (admin, caixa, desconto, estorno, comissão) geram registro em `auditLogs`.
+
+---
+
+## 4. Segurança do Firestore, Regras e Segredos
+
+- **`firestore.rules` default-deny**: todas as coleções canônicas bloqueiam leitura/escrita direta por clientes não privilegiados; o acesso ocorre exclusivamente pelo backend Express autenticado. Validação estática `npm run rules:lint` aprovada.
+- **Menor privilégio**: a conta de serviço dedicada na Hostinger deve possuir apenas **`roles/datastore.user`**. Nunca usar `Owner`, `Editor` ou contas compartilhadas.
+- **Desacoplamento de Korte/ELECE/AI Studio**: `src/lib/firebase-admin.ts` e `src/lib/firebase.ts` não carregam mais `firebase-applet-config.json`.
+- **Bloqueio de Base64 no Firestore**: `assertNoRawBase64Image()` exige uso de `StorageProvider`.
+- **Trava de produção**: `APP_ENV=production` não sobe sem `ALLOW_PRODUCTION_FIRESTORE=true`.
+- **Higiene de segredos e frontend**:
+  - `.env.example` e `.env.hostinger.firestore.example` contêm apenas placeholders vazios.
+  - Build do frontend gera **`0` source maps** (`MAPS=0`).
+  - Nenhuma chamada LLM ou exposição de `GEMINI_API_KEY`.
+- **Auditoria de dependências (`npm audit --omit=dev --audit-level=high`)**:
+  - **0 vulnerabilidades altas ou críticas** em dependências de produção (4 moderadas transitivas associadas a `minimatch`/`vite-plugin-pwa`).
+
+---
+
+## 5. Riscos Residuais e Recomendações Pré-Produção
+
+1. **Testes no emulador oficial e no Firestore real**: ainda pendentes (requer Java JDK 25+ via GitHub Actions `.github/workflows/firebase-tests.yml` e conta de serviço dedicada em `ibarbear`).
+2. **Assinatura de webhook Mercado Pago e SMTP**: precisam de credenciais reais na Hostinger antes da abertura comercial.
+3. **Chaves públicas `VITE_FIREBASE_*`**: se desejar Login com Google, configure-as no painel antes do build e habilite o provedor + domínios autorizados no Firebase Console.
+4. **Backups externos**: agende exportação periódica com hash SHA-256 fora do servidor da Hostinger.

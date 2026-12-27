@@ -1275,7 +1275,7 @@ async function main() {
   });
 
   // CT-140: Boot server app check (live, ready, version, no secret leakage)
-  await runCase('CT-140', 'Compatibilidade Hostinger, /api/health/live & /ready (versão 4.0.0-beta.5)', async () => {
+  await runCase('CT-140', 'Compatibilidade Hostinger, /api/health/live & /ready (versão 4.0.0-beta.7)', async () => {
     const { createApp } = await import('../server.ts');
     const app: Express = await createApp({ attachVite: false, listen: false });
     const server = http.createServer(app);
@@ -1285,11 +1285,11 @@ async function main() {
     const baseUrl = `http://127.0.0.1:${port}`;
     try {
       const live = await fetch(`${baseUrl}/api/health/live`).then((r) => r.json() as Promise<Record<string, unknown>>);
-      assert.equal(live['version'], '4.0.0-beta.5');
+      assert.equal(live['version'], '4.0.0-beta.7');
       assert.equal(live['status'], 'ok');
       const readyRaw = await fetch(`${baseUrl}/api/health/ready`).then((r) => r.text());
       const ready = JSON.parse(readyRaw) as Record<string, unknown>;
-      assert.equal(ready['version'], '4.0.0-beta.5');
+      assert.equal(ready['version'], '4.0.0-beta.7');
       assert.equal(readyRaw.includes('FIREBASE_PRIVATE_KEY'), false);
       assert.equal(readyRaw.includes('SQL_PASSWORD'), false);
       return `live & ready OK (v=${String(live['version'])}, provider=${String(ready['databaseProvider'])})`;

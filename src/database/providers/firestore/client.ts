@@ -3,9 +3,11 @@ import { getEnvConfig } from '../../../config/env.ts';
 import { assertNonProductionFirestoreTarget } from '../../validators/databaseValidators.ts';
 import {
   detectFirebasePlanModel,
+  EMULATOR_DEMO_PROJECT_ID,
   getNamedFirestoreInstance,
   OFFICIAL_ADMIN_APP_NAME,
-  OFFICIAL_FIRESTORE_DATABASE_ID,
+  STANDALONE_FIREBASE_PROJECT_ID,
+  STANDALONE_FIRESTORE_DATABASE_ID,
   type DetectedQuotaPlan,
 } from './connection.ts';
 
@@ -993,6 +995,8 @@ export class AdminFirestoreDriver implements FirestoreDriver {
   readonly mode: 'admin' | 'emulator';
   readonly quota = new QuotaTracker();
   private readonly db: Firestore;
+  private readonly nativeQueries = new WeakMap<QueryLike, AdminQuery>();
+  private readonly queryMeta = new WeakMap<QueryLike, { colName: string; colPath: string; sigParts: string[] }>();
 
   constructor(db: Firestore, usesEmulator: boolean) {
     this.db = db;
@@ -1039,7 +1043,7 @@ export class AdminFirestoreDriver implements FirestoreDriver {
 
   private wrapQuery(q: AdminQuery, colName: string, colPath: string, sigParts: string[] = []): QueryLike {
     const tenant = extractTenantFromPath(colPath);
-    return {
+    const wrapped: QueryLike = {
       where: (field, op, value) =>
         this.wrapQuery(q.where(field, op, value), colName, colPath, [...sigParts, `${field}${op}${String(value)}`]),
       orderBy: (field, direction = 'asc') =>
@@ -1062,6 +1066,9 @@ export class AdminFirestoreDriver implements FirestoreDriver {
         };
       },
     };
+    this.nativeQueries.set(wrapped, q);
+    this.queryMeta.set(wrapped, { colName, colPath, sigParts });
+    return wrapped;
   }
 
   doc(docPath: string): DocumentReferenceLike {
@@ -1071,18 +1078,31 @@ export class AdminFirestoreDriver implements FirestoreDriver {
   collection(collectionPath: string): CollectionReferenceLike {
     const col = this.db.collection(collectionPath);
     const wrappedQuery = this.wrapQuery(col, col.id, col.path);
-    return {
+    const colRef: CollectionReferenceLike = {
       ...wrappedQuery,
       id: col.id,
       path: col.path,
       doc: (docId?: string) => (docId ? this.wrapDoc(col.doc(docId)) : this.wrapDoc(col.doc())),
     };
+    // Preserve native query reference on the CollectionReference wrapper itself
+    this.nativeQueries.set(colRef, col);
+    this.queryMeta.set(colRef, { colName: col.id, colPath: col.path, sigParts: [] });
+    return colRef;
   }
 
   async runTransaction<T>(fn: (tx: TransactionLike) => Promise<T>, label = 'transaction'): Promise<T> {
     return this.db.runTransaction(async (adminTx: AdminTransaction) => {
+      let hasWritten = false;
+      const assertReadBeforeWrite = (opName: string) => {
+        if (hasWritten) {
+          throw new Error(
+            `FAILED_PRECONDITION: Leitura transacional (${opName}) realizada após escrita na transação "${label}". Todas as leituras devem ocorrer antes das escritas.`,
+          );
+        }
+      };
       const tx: TransactionLike = {
         get: async (ref) => {
+          assertReadBeforeWrite('get');
           this.quota.recordRead(1, `${label}.get`, extractTenantFromPath(ref.path));
           const snap = await adminTx.get(this.db.doc(ref.path));
           return {
@@ -1093,6 +1113,7 @@ export class AdminFirestoreDriver implements FirestoreDriver {
           };
         },
         getAll: async (...refs) => {
+          assertReadBeforeWrite('getAll');
           for (const r of refs) {
             this.quota.recordRead(1, `${label}.getAll`, extractTenantFromPath(r.path));
           }
@@ -1105,9 +1126,34 @@ export class AdminFirestoreDriver implements FirestoreDriver {
           }));
         },
         getQuery: async (query) => {
-          return query.get();
+          assertReadBeforeWrite('getQuery');
+          const nativeQuery = this.nativeQueries.get(query);
+          if (!nativeQuery) {
+            throw new Error(
+              `NATIVE_QUERY_NOT_FOUND: Consulta passada para tx.getQuery na transação "${label}" não pertence a este AdminFirestoreDriver.`,
+            );
+          }
+          const meta = this.queryMeta.get(query);
+          if (meta) {
+            this.quota.recordQuerySignature(`${meta.colPath}?${meta.sigParts.join('&')}`);
+          }
+          // CRITICAL: Execute query strictly inside the native Admin SDK transaction
+          const snap = await adminTx.get(nativeQuery);
+          const tenant = meta ? extractTenantFromPath(meta.colPath) : 'global';
+          this.quota.recordRead(Math.max(1, snap.size), `${label}.query:${meta?.colName ?? 'unknown'}`, tenant);
+          return {
+            docs: snap.docs.map((d) => ({
+              id: d.id,
+              path: d.ref.path,
+              exists: d.exists,
+              data: () => d.data(),
+            })),
+            empty: snap.empty,
+            size: snap.size,
+          };
         },
         set: (ref, data, options) => {
+          hasWritten = true;
           this.quota.recordWrite(1, `${label}.set`, extractTenantFromPath(ref.path));
           if (options?.merge) {
             adminTx.set(this.db.doc(ref.path), data, { merge: true });
@@ -1116,14 +1162,17 @@ export class AdminFirestoreDriver implements FirestoreDriver {
           }
         },
         create: (ref, data) => {
+          hasWritten = true;
           this.quota.recordWrite(1, `${label}.create`, extractTenantFromPath(ref.path));
           adminTx.create(this.db.doc(ref.path), data);
         },
         update: (ref, data) => {
+          hasWritten = true;
           this.quota.recordWrite(1, `${label}.update`, extractTenantFromPath(ref.path));
           adminTx.update(this.db.doc(ref.path), data);
         },
         delete: (ref) => {
+          hasWritten = true;
           this.quota.recordDelete(1, `${label}.delete`, extractTenantFromPath(ref.path));
           adminTx.delete(this.db.doc(ref.path));
         },
@@ -1172,24 +1221,32 @@ export function getSharedTransactionalFirestoreEngine(): TransactionalFirestoreE
 export function getHomologFirestoreDriver(options?: { forceEngine?: boolean }): FirestoreDriver {
   assertNonProductionFirestoreTarget();
 
+  const cfg = getEnvConfig();
   if (options?.forceEngine) {
+    if (cfg.isProduction) {
+      throw new Error('Banco em memória é estritamente proibido em produção.');
+    }
     return getSharedTransactionalFirestoreEngine();
   }
 
-  const cfg = getEnvConfig();
-  if (cfg.firebase.usesEmulator || cfg.firebase.hasServiceAccountCredentials) {
+  if (
+    cfg.firebase.usesEmulator ||
+    cfg.firebase.hasServiceAccountCredentials ||
+    cfg.firebase.hasApplicationDefaultCredentialsFile
+  ) {
+    if (cfg.isProduction && cfg.firebase.usesEmulator) {
+      throw new Error('Emuladores Firebase (FIRESTORE_EMULATOR_HOST) são estritamente proibidos em produção.');
+    }
     if (!cachedAdminDriver) {
       const targetProjectId =
-        cfg.firebase.projectId || (cfg.firebase.usesEmulator ? 'demo-ibarbear' : 'ibarbear');
-      const explicitDbId = cfg.firebase.databaseId || '(default)';
-      const allowDefault =
-        explicitDbId === '(default)' &&
-        (cfg.firebase.usesEmulator || targetProjectId === 'ibarbear');
-      // Delegate initialization to connection.ts (enforces strict "(default)" allowlist)
+        cfg.firebase.projectId ||
+        (cfg.firebase.usesEmulator ? EMULATOR_DEMO_PROJECT_ID : STANDALONE_FIREBASE_PROJECT_ID);
+      const explicitDbId = cfg.firebase.databaseId || STANDALONE_FIRESTORE_DATABASE_ID;
+      // Delegate initialization to connection.ts (enforces strict demo-ibarbear/(default) or ibarbear/(default))
       const { db } = getNamedFirestoreInstance({
         requireOfficialMatch: false,
-        allowDefaultDatabase: allowDefault,
-        forbidEmulator: false,
+        allowDefaultDatabase: explicitDbId === STANDALONE_FIRESTORE_DATABASE_ID,
+        forbidEmulator: cfg.isProduction,
         overrideProjectId: targetProjectId,
         overrideDatabaseId: explicitDbId,
         appName: HOMOLOG_FIREBASE_APP_NAME,
@@ -1199,13 +1256,24 @@ export function getHomologFirestoreDriver(options?: { forceEngine?: boolean }): 
     return cachedAdminDriver;
   }
 
-  // Safe local simulation fallback ONLY when neither Emulator nor Service Account is configured in non-prod
-  return getSharedTransactionalFirestoreEngine();
+  // Only allow explicit in-memory test engine when opted in for unit/automated tests (NEVER in production or when REQUIRE_EMULATOR=true)
+  if (
+    cfg.isTest &&
+    !cfg.isProduction &&
+    process.env['ALLOW_IN_MEMORY_FIRESTORE_TEST'] === 'true' &&
+    process.env['REQUIRE_EMULATOR'] !== 'true'
+  ) {
+    return getSharedTransactionalFirestoreEngine();
+  }
+
+  throw new Error(
+    'DATABASE_PROVIDER=firestore exige credenciais Firebase explícitas (FIRESTORE_EMULATOR_HOST, GOOGLE_APPLICATION_CREDENTIALS ou FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY). Nenhum fallback em memória é permitido em homologação ou produção.',
+  );
 }
 
 export async function checkFirestoreHealth(timeoutMs = 2500): Promise<{
   ok: boolean;
-  mode: 'admin' | 'emulator' | 'transactional-engine';
+  mode: 'admin' | 'emulator' | 'transactional-engine' | 'unconfigured';
   latencyMs: number;
   quota: QuotaReport;
 }> {
@@ -1226,7 +1294,7 @@ export async function checkFirestoreHealth(timeoutMs = 2500): Promise<{
   } catch {
     return {
       ok: false,
-      mode: 'transactional-engine',
+      mode: 'unconfigured',
       latencyMs: Date.now() - started,
       quota: getSharedTransactionalFirestoreEngine().quota.getReport(),
     };

@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {
   getNamedFirestoreInstance,
-  OFFICIAL_FIREBASE_PROJECT_ID,
-  OFFICIAL_FIRESTORE_DATABASE_ID,
+  STANDALONE_FIREBASE_PROJECT_ID,
+  STANDALONE_FIRESTORE_DATABASE_ID,
 } from '../src/database/providers/firestore/connection.ts';
 
 /**
- * Controlled Smoke Test for Official Firestore Enterprise Database (Korte).
+ * Controlled Smoke Test for Official Standalone Firestore Database (ibarbear / (default)).
  *
  * SAFETY GATE:
  * This script is PREPARED and MUST NOT run automatically.
@@ -32,9 +32,9 @@ async function main() {
           status: 'BLOCKED_SAFETY_GATE',
           writesPerformed: 0,
           reason:
-            'Execução bloqueada por segurança. Este script cria e remove registros fictícios no Firestore oficial Korte e exige --authorize-real-write + ALLOW_REAL_FIREBASE_SMOKE_TEST=true.',
-          targetProjectId: OFFICIAL_FIREBASE_PROJECT_ID,
-          targetDatabaseId: OFFICIAL_FIRESTORE_DATABASE_ID,
+            'Execução bloqueada por segurança. Este script cria e remove registros fictícios no Firestore real ibarbear/(default) e exige --authorize-real-write + ALLOW_REAL_FIREBASE_SMOKE_TEST=true.',
+          targetProjectId: STANDALONE_FIREBASE_PROJECT_ID,
+          targetDatabaseId: STANDALONE_FIRESTORE_DATABASE_ID,
         },
         null,
         2,
@@ -45,9 +45,11 @@ async function main() {
 
   const runId = `homolog_smoke_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const { db, target } = getNamedFirestoreInstance({
-    requireOfficialMatch: true,
+    overrideProjectId: STANDALONE_FIREBASE_PROJECT_ID,
+    overrideDatabaseId: STANDALONE_FIRESTORE_DATABASE_ID,
+    requireOfficialMatch: false,
     forbidEmulator: true,
-    appName: 'ibarbear-korte-smoke-test',
+    appName: 'ibarbear-standalone-smoke-test',
   });
 
   const createdPaths: string[] = [];

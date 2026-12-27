@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import type { Express } from 'express';
 import QRCode from 'qrcode';
 import { z } from 'zod';
-import { checkDatabaseHealth } from '../db/index.ts';
 import { getEnvConfig, getEnvironmentReadiness } from '../config/env.ts';
 import {
   checkFirestoreHealth,
@@ -52,35 +51,23 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
   app.get('/api/health/ready', async (_req, res) => {
     const currentCfg = getEnvConfig();
     const readiness = getEnvironmentReadiness(currentCfg);
+    const fsHealth = await checkFirestoreHealth(2500);
+    const configStatus =
+      readiness.features.firestoreConfigured || fsHealth.ok
+        ? readiness.productionReady || !currentCfg.isProduction
+          ? 'ok'
+          : 'incomplete'
+        : 'incomplete';
 
-    if (currentCfg.databaseProvider === 'firestore' && !currentCfg.isProduction) {
-      const fsHealth = await checkFirestoreHealth(2500);
-      res.status(fsHealth.ok ? 200 : 503).json({
-        status: fsHealth.ok ? 'ready' : 'degraded',
-        app: 'iBarbear Studio',
-        version: currentCfg.appVersion,
-        databaseProvider: 'firestore',
-        checks: {
-          database: fsHealth.ok ? 'ok' : 'unavailable',
-          schema: 'ok',
-          configuration: readiness.productionReady || !readiness.appEnv.startsWith('prod') ? 'ok' : 'incomplete',
-        },
-        timestamp: new Date().toISOString(),
-      });
-      return;
-    }
-
-    const dbHealth = await checkDatabaseHealth(2500);
-    const ok = dbHealth.ok && dbHealth.schemaOk;
-    res.status(ok ? 200 : 503).json({
-      status: ok ? 'ready' : 'degraded',
+    res.status(fsHealth.ok ? 200 : 503).json({
+      status: fsHealth.ok ? 'ready' : 'degraded',
       app: 'iBarbear Studio',
       version: currentCfg.appVersion,
-      databaseProvider: currentCfg.databaseProvider,
+      databaseProvider: 'firestore',
       checks: {
-        database: dbHealth.ok ? 'ok' : 'unavailable',
-        schema: dbHealth.schemaOk ? 'ok' : 'pending_migration',
-        configuration: readiness.productionReady || !readiness.appEnv.startsWith('prod') ? 'ok' : 'incomplete',
+        database: fsHealth.ok ? 'ok' : 'unavailable',
+        schema: 'ok',
+        configuration: configStatus,
       },
       timestamp: new Date().toISOString(),
     });
@@ -106,7 +93,7 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
         configured,
         hasIndividualAdmins,
         viaEnv,
-        allowPublicClaim: currentCfg.superadmin.allowPublicClaim && !configured,
+        allowPublicClaim: false,
         appEnv: currentCfg.appEnv,
       });
     } catch (err) {
@@ -125,114 +112,20 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
     createRateLimitMiddleware(RATE_LIMIT_POLICIES.superadminAuth),
     async (req: AuthRequest, res) => {
       try {
-        const currentCfg = getEnvConfig();
-        if (!currentCfg.superadmin.allowPublicClaim) {
-          logStructured({
-            level: 'warn',
-            category: 'superadmin',
-            correlationId: req.correlationId,
-            route: '/api/superadmin/claim',
-            method: 'POST',
-            statusCode: 403,
-            message: 'Tentativa bloqueada de claim público do superadmin em ambiente restrito/produção',
-            persist: true,
-          });
-          res.status(403).json({
-            code: 'PUBLIC_CLAIM_DISABLED',
-            error:
-              'Bootstrap público desabilitado neste ambiente. Provisione contas administrativas individuais via CLI seguro.',
-          });
-          return;
-        }
-
-        if (currentCfg.superadmin.passcodeConfigured) {
-          res.status(403).json({
-            error: 'O acesso administrativo já está configurado por variável de ambiente.',
-          });
-          return;
-        }
-
-        const ctx = getDatabaseContext();
-        const [existingAdmins, existingLegacy] = await Promise.all([
-          ctx.superadmin.listAccounts(),
-          ctx.platformConfig.getValue(SUPERADMIN_HASH_KEY),
-        ]);
-
-        if (existingAdmins.length > 0 || existingLegacy) {
-          res.status(409).json({
-            error: 'Já existe uma conta administrativa configurada.',
-          });
-          return;
-        }
-
-        const schema = z.object({
-          name: z.string().trim().min(2).max(120).optional().default('Administrador Principal'),
-          email: z.string().trim().email().max(160).optional(),
-          password: z.string().min(8).max(128),
+        logStructured({
+          level: 'warn',
+          category: 'superadmin',
+          correlationId: req.correlationId,
+          route: '/api/superadmin/claim',
+          method: 'POST',
+          statusCode: 403,
+          message: 'Endpoint público /api/superadmin/claim desabilitado permanentemente (use npm run admin:provision)',
+          persist: true,
         });
-        const parsed = schema.safeParse(req.body);
-        if (!parsed.success || !evaluatePasswordStrength(parsed.data.password).valid) {
-          res.status(400).json({
-            error:
-              'Defina uma senha forte (mínimo 8 caracteres com maiúscula, minúscula e número).',
-          });
-          return;
-        }
-
-        const email = (parsed.data.email || PRIMARY_ADMIN_EMAIL).toLowerCase();
-        const passwordHash = await hashPassword(parsed.data.password);
-
-        const createdAdmin = await ctx.superadmin.createAccount({
-          email,
-          name: parsed.data.name,
-          passwordHash,
-          role: 'global_admin',
-          mfaEnabled: false,
-          mfaSecretEnc: null,
-          mfaRecoveryHashesJson: [],
-          tokenVersion: 1,
-          failedAttempts: 0,
-          lockedUntil: null,
-          isActive: true,
-          lastLoginAt: null,
-        });
-
-        const session = await createPersistedSession({
-          uid: `superadmin:${createdAdmin.id}`,
-          adminAccountId: createdAdmin.id,
-          kind: 'superadmin',
-          tokenVersion: createdAdmin.tokenVersion,
-          ttlSeconds: currentCfg.session.superadminTtlSeconds,
-          req,
-        });
-
-        await ctx.audit.append({
-          barbershopId: null,
-          userId: null,
-          actorName: createdAdmin.name,
-          actorRole: createdAdmin.role,
-          module: 'superadmin',
-          action: 'superadmin.account_claimed_nonprod',
-          entityType: 'admin_account',
-          entityId: String(createdAdmin.id),
-          reason: null,
-          beforeJson: null,
-          afterJson: { email: maskEmail(createdAdmin.email), role: createdAdmin.role },
-          detailsJson: null,
-          ipAddress: null,
-          userAgent: null,
-          isSandbox: false,
-        });
-
-        res.status(201).json({
-          token: session.token,
-          admin: {
-            id: createdAdmin.id,
-            email: createdAdmin.email,
-            name: createdAdmin.name,
-            role: createdAdmin.role,
-            mfaEnabled: createdAdmin.mfaEnabled,
-          },
+        res.status(403).json({
+          code: 'PUBLIC_CLAIM_DISABLED',
+          error:
+            'Criação pública de administradores globais está desabilitada. Execute o script administrativo seguro no servidor (npm run admin:provision).',
         });
       } catch (err) {
         logStructured({
@@ -731,18 +624,14 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
       const ctx = getDatabaseContext();
       const readiness = getEnvironmentReadiness(currentCfg);
 
-      const firestoreHealth =
-        !currentCfg.isProduction ? await checkFirestoreHealth(1500).catch(() => null) : null;
+      const firestoreHealth = await checkFirestoreHealth(2500).catch(() => null);
 
-      const dbHealth =
-        currentCfg.databaseProvider === 'firestore'
-          ? {
-              ok: Boolean(firestoreHealth?.ok),
-              latencyMs: firestoreHealth?.latencyMs ?? 0,
-              schemaOk: true,
-              missingTables: [] as string[],
-            }
-          : await checkDatabaseHealth(3000);
+      const dbHealth = {
+        ok: Boolean(firestoreHealth?.ok),
+        latencyMs: firestoreHealth?.latencyMs ?? 0,
+        schemaOk: true,
+        missingTables: [] as string[],
+      };
 
       const metrics = await ctx.telemetry.getHealthMetrics24h();
 
@@ -846,32 +735,28 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
     try {
       const {
         detectFirebasePlanModel,
-        OFFICIAL_FIREBASE_PROJECT_ID,
-        OFFICIAL_FIRESTORE_DATABASE_ID,
-        OFFICIAL_FIRESTORE_MODE,
-        OFFICIAL_FIRESTORE_REGION,
+        STANDALONE_EXPECTED_REGION,
+        STANDALONE_FIREBASE_PROJECT_ID,
+        STANDALONE_FIRESTORE_DATABASE_ID,
+        STANDALONE_FIRESTORE_MODE,
       } = await import('../database/providers/firestore/connection.ts');
       const currentCfg = getEnvConfig();
       const driver = getHomologFirestoreDriver();
       const quota = driver.quota.getReport();
       const projections = driver.quota.projectSparkUsage([1, 5, 10, 15, 20, 25, 30, 50, 100]);
       const detected = detectFirebasePlanModel();
-      const effectiveProjectId = currentCfg.firebase.projectId || OFFICIAL_FIREBASE_PROJECT_ID;
-      const effectiveDatabaseId = currentCfg.firebase.databaseId || OFFICIAL_FIRESTORE_DATABASE_ID;
-      const effectiveRegion =
-        currentCfg.firebase.region ||
-        (effectiveProjectId === OFFICIAL_FIREBASE_PROJECT_ID
-          ? OFFICIAL_FIRESTORE_REGION
-          : 'southamerica-east1');
+      const effectiveProjectId = currentCfg.firebase.projectId || STANDALONE_FIREBASE_PROJECT_ID;
+      const effectiveDatabaseId = currentCfg.firebase.databaseId || STANDALONE_FIRESTORE_DATABASE_ID;
+      const effectiveRegion = currentCfg.firebase.region || STANDALONE_EXPECTED_REGION;
 
       res.json({
-        provider: currentCfg.databaseProvider,
+        provider: 'firestore',
         mode: driver.mode,
         firebaseProjectId: effectiveProjectId,
         databaseId: effectiveDatabaseId,
         region: effectiveRegion,
         edition: detected.edition,
-        databaseMode: OFFICIAL_FIRESTORE_MODE,
+        databaseMode: STANDALONE_FIRESTORE_MODE,
         quotaModel: detected.quotaLabel,
         detectedPlan: detected.detectedPlan,
         usesEmulator: currentCfg.firebase.usesEmulator,

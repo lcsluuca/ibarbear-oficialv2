@@ -1,18 +1,9 @@
 import crypto from 'node:crypto';
-import { and, eq, isNull, sql } from 'drizzle-orm';
-import { db } from '../../db/index.ts';
-import {
-  appointments,
-  barbershops,
-  clients,
-  professionals,
-  services,
-} from '../../db/schema.ts';
 import { normalizePhone } from '../../utils/crm.ts';
 import { resolveFinanceConfig } from '../../utils/erpFinance.ts';
 import {
-  computeAvailableSlots,
   DEFAULT_TIMEZONE,
+  computeAvailableSlots,
   findNextAvailableSlot,
   getDayKey,
   getTodayKeyInZone,
@@ -28,7 +19,7 @@ import type {
   DatabaseContext,
 } from '../interfaces/repositories.ts';
 import { getHomologFirestoreDriver } from '../providers/firestore/client.ts';
-import { stripUndefinedFields } from '../adapters/firestoreAdapters.ts';
+import { stripUndefinedFields, toDate, toNullableDate } from '../adapters/firestoreAdapters.ts';
 import {
   ConflictError,
   NotFoundError,
@@ -54,23 +45,6 @@ function normalizeNameForCompare(name: string): string {
     .replace(/\s+/g, ' ');
 }
 
-function serializePgAppointment(
-  a: typeof appointments.$inferSelect,
-  prof?: { name: string; displayName?: string | null; photoUrl?: string | null } | null,
-) {
-  return {
-    ...a,
-    status: a.status as AppointmentEntity['status'],
-    source: (a.source === 'admin' ? 'admin' : 'public') as AppointmentEntity['source'],
-    paymentStatus: ((a.paymentStatus as AppointmentEntity['paymentStatus']) || 'unpaid') as AppointmentEntity['paymentStatus'],
-    effectiveCompletedAt: a.effectiveCompletedAt ? a.effectiveCompletedAt.toISOString() : null,
-    createdAt: a.createdAt.toISOString(),
-    updatedAt: a.updatedAt.toISOString(),
-    professionalName: prof?.name ?? 'Profissional',
-    professionalDisplayName: prof?.displayName?.trim() || prof?.name || 'Profissional',
-    professionalPhoto: prof?.photoUrl ?? null,
-  };
-}
 
 export function serializeAppointmentEntity(
   a: AppointmentEntity,
@@ -115,80 +89,6 @@ export function serializeAppointmentEntity(
   };
 }
 
-export async function findOrCreateClientInPgTx(
-  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
-  params: {
-    barbershopId: number;
-    name: string;
-    whatsapp: string;
-    email?: string | null;
-    preferredProfessionalId?: number | null;
-    createdAt?: Date;
-  },
-): Promise<number> {
-  const normPhone = normalizePhone(params.whatsapp);
-  const cleanName = params.name.trim().slice(0, 120) || 'Cliente';
-  const cleanEmail = params.email?.trim() || null;
-
-  if (normPhone.length >= 8) {
-    const [existing] = await tx
-      .select()
-      .from(clients)
-      .where(and(eq(clients.barbershopId, params.barbershopId), eq(clients.normalizedPhone, normPhone)))
-      .orderBy(clients.id)
-      .limit(1);
-
-    if (existing) {
-      const existingNorm = normalizeNameForCompare(existing.name);
-      const incomingNorm = normalizeNameForCompare(cleanName);
-      const namesDiffer =
-        existingNorm &&
-        incomingNorm &&
-        existingNorm !== incomingNorm &&
-        !existingNorm.includes(incomingNorm) &&
-        !incomingNorm.includes(existingNorm);
-
-      const updates: Partial<typeof clients.$inferInsert> = { updatedAt: new Date() };
-      let changed = false;
-      if (!existing.email && cleanEmail) {
-        updates.email = cleanEmail;
-        changed = true;
-      }
-      if (namesDiffer && !existing.sharedPhoneFlag) {
-        updates.sharedPhoneFlag = true;
-        changed = true;
-      }
-      if (changed) {
-        await tx
-          .update(clients)
-          .set(updates)
-          .where(and(eq(clients.id, existing.id), eq(clients.barbershopId, params.barbershopId)));
-      }
-      return existing.id;
-    }
-  }
-
-  const [created] = await tx
-    .insert(clients)
-    .values({
-      barbershopId: params.barbershopId,
-      name: cleanName,
-      whatsapp: params.whatsapp.trim().slice(0, 32),
-      normalizedPhone: normPhone || cleanName.toLowerCase().slice(0, 32),
-      email: cleanEmail,
-      preferredProfessionalId: params.preferredProfessionalId ?? null,
-      appointmentRemindersConsent: true,
-      promoConsent: false,
-      photoConsent: false,
-      status: 'active',
-      tagsJson: [],
-      sharedPhoneFlag: false,
-      ...(params.createdAt ? { createdAt: params.createdAt } : {}),
-    })
-    .returning({ id: clients.id });
-
-  return created.id;
-}
 
 export async function findOrCreateClientOp(
   ctx: DatabaseContext,
@@ -201,9 +101,6 @@ export async function findOrCreateClientOp(
     createdAt?: Date;
   },
 ): Promise<number> {
-  if (ctx.provider === 'postgres') {
-    return db.transaction((tx) => findOrCreateClientInPgTx(tx, params));
-  }
 
   const normPhone = normalizePhone(params.whatsapp);
   const cleanName = params.name.trim().slice(0, 120) || 'Cliente';
@@ -270,33 +167,6 @@ export async function backfillClientsForBarbershopOp(
   ctx: DatabaseContext,
   barbershopId: number,
 ): Promise<void> {
-  if (ctx.provider === 'postgres') {
-    const unlinked = await db
-      .select()
-      .from(appointments)
-      .where(and(eq(appointments.barbershopId, barbershopId), isNull(appointments.clientId)))
-      .orderBy(appointments.date, appointments.startMinutes);
-
-    if (unlinked.length === 0) return;
-
-    await db.transaction(async (tx) => {
-      for (const appt of unlinked) {
-        const clientId = await findOrCreateClientInPgTx(tx, {
-          barbershopId,
-          name: appt.clientName,
-          whatsapp: appt.clientWhatsapp,
-          email: appt.clientEmail,
-          preferredProfessionalId: appt.professionalId,
-          createdAt: appt.createdAt,
-        });
-        await tx
-          .update(appointments)
-          .set({ clientId })
-          .where(and(eq(appointments.id, appt.id), eq(appointments.barbershopId, barbershopId)));
-      }
-    });
-    return;
-  }
 
   const allApptsRes = await ctx.appointments.listByShop(barbershopId, { limit: 2000 });
   const unlinked = allApptsRes.items.filter((a) => !a.clientId);
@@ -324,38 +194,6 @@ export async function getAvailabilityOp(
     ignoreAppointmentId?: number;
   },
 ) {
-  if (ctx.provider === 'postgres') {
-    const [svc] = await db
-      .select()
-      .from(services)
-      .where(and(eq(services.id, params.serviceId), eq(services.barbershopId, params.shop.id)))
-      .limit(1);
-    if (!svc) return { slots: [], foundService: false };
-
-    const [profs, dayAppts] = await Promise.all([
-      db
-        .select()
-        .from(professionals)
-        .where(and(eq(professionals.barbershopId, params.shop.id), eq(professionals.isActive, true))),
-      db
-        .select()
-        .from(appointments)
-        .where(and(eq(appointments.barbershopId, params.shop.id), eq(appointments.date, params.date))),
-    ]);
-
-    const slots = computeAvailableSlots({
-      date: params.date,
-      durationMinutes: svc.durationMinutes,
-      businessHours: params.shop.businessHoursJson,
-      professionals: profs,
-      existingAppointments: dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-      preferredProfessionalId: params.professionalId,
-      ignoreAppointmentId: params.ignoreAppointmentId,
-      timeZone: DEFAULT_TIMEZONE,
-      stepMinutes: 15,
-    });
-    return { slots, foundService: true };
-  }
 
   const svc = await ctx.services.findById(params.shop.id, params.serviceId);
   if (!svc) return { slots: [], foundService: false };
@@ -391,56 +229,6 @@ export async function getNextAvailableOp(
   const now = params.now ?? new Date();
   const todayKey = getTodayKeyInZone(DEFAULT_TIMEZONE, now);
 
-  if (ctx.provider === 'postgres') {
-    const [svc] = await db
-      .select()
-      .from(services)
-      .where(
-        and(
-          eq(services.id, params.serviceId),
-          eq(services.barbershopId, params.shop.id),
-          eq(services.isActive, true),
-        ),
-      )
-      .limit(1);
-    if (!svc) return { next: null, todayKey };
-
-    const [profs, upcomingAppts] = await Promise.all([
-      db
-        .select({
-          id: professionals.id,
-          name: professionals.name,
-          isActive: professionals.isActive,
-          workHoursJson: professionals.workHoursJson,
-        })
-        .from(professionals)
-        .where(and(eq(professionals.barbershopId, params.shop.id), eq(professionals.isActive, true))),
-      db
-        .select({
-          id: appointments.id,
-          professionalId: appointments.professionalId,
-          date: appointments.date,
-          startMinutes: appointments.startMinutes,
-          endMinutes: appointments.endMinutes,
-          status: appointments.status,
-        })
-        .from(appointments)
-        .where(and(eq(appointments.barbershopId, params.shop.id), sql`${appointments.date} >= ${todayKey}`)),
-    ]);
-
-    const next = findNextAvailableSlot({
-      durationMinutes: svc.durationMinutes,
-      businessHours: params.shop.businessHoursJson,
-      professionals: profs,
-      existingAppointments: upcomingAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-      preferredProfessionalId: params.professionalId,
-      now,
-      timeZone: DEFAULT_TIMEZONE,
-      maxDaysAhead: 30,
-      stepMinutes: 15,
-    });
-    return { next, todayKey };
-  }
 
   const svc = await ctx.services.findById(params.shop.id, params.serviceId);
   if (!svc || !svc.isActive) return { next: null, todayKey };
@@ -511,133 +299,6 @@ export async function bookAppointmentOp(
     allowPast = false,
   } = params;
 
-  if (ctx.provider === 'postgres') {
-    return db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(${shop.id}, ${dateKeyToInt(date)})`);
-
-      const [svc] = await tx
-        .select()
-        .from(services)
-        .where(and(eq(services.id, serviceId), eq(services.barbershopId, shop.id), eq(services.isActive, true)))
-        .limit(1);
-      if (!svc) {
-        return { error: 'Serviço indisponível ou não encontrado.', status: 404 as const };
-      }
-
-      const endMinutes = startMinutes + svc.durationMinutes;
-      const zonedNow = getZonedDateParts(new Date(), DEFAULT_TIMEZONE);
-      const todayKey = zonedNow.dateKey;
-      if (!allowPast) {
-        const nowMins = zonedNow.minutes;
-        if (date < todayKey || (date === todayKey && startMinutes <= nowMins)) {
-          return { error: 'Não é possível agendar em um horário que já passou.', status: 400 as const };
-        }
-      }
-
-      const dayKey = getDayKey(date);
-      if (!isWindowAllowedForDay(startMinutes, endMinutes, shop.businessHoursJson[dayKey])) {
-        return { error: 'Horário fora do funcionamento ou em intervalo do estabelecimento.', status: 409 as const };
-      }
-
-      const shopProfs = await tx
-        .select()
-        .from(professionals)
-        .where(and(eq(professionals.barbershopId, shop.id), eq(professionals.isActive, true)));
-
-      const dayAppts = await tx
-        .select()
-        .from(appointments)
-        .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.date, date)));
-
-      let chosenProf = null as (typeof shopProfs)[number] | null;
-      if (professionalId !== null) {
-        const target = shopProfs.find((p) => p.id === professionalId);
-        if (!target) {
-          return { error: 'Profissional indisponível.', status: 404 as const };
-        }
-        const ok = isProfessionalAvailable(
-          target,
-          date,
-          startMinutes,
-          endMinutes,
-          shop.businessHoursJson,
-          dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        );
-        if (!ok) {
-          return {
-            error: 'Este horário acabou de ser ocupado. Escolha outro horário disponível.',
-            status: 409 as const,
-          };
-        }
-        chosenProf = target;
-      } else {
-        const availableIds = shopProfs
-          .filter((p) =>
-            isProfessionalAvailable(
-              p,
-              date,
-              startMinutes,
-              endMinutes,
-              shop.businessHoursJson,
-              dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-            ),
-          )
-          .map((p) => p.id);
-        const pickedId = pickBestProfessional(
-          availableIds,
-          date,
-          dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-        );
-        chosenProf = shopProfs.find((p) => p.id === pickedId) ?? null;
-        if (!chosenProf) {
-          return {
-            error: 'Nenhum profissional disponível neste horário. Tente outro horário.',
-            status: 409 as const,
-          };
-        }
-      }
-
-      const linkedClientId = await findOrCreateClientInPgTx(tx, {
-        barbershopId: shop.id,
-        name: clientName,
-        whatsapp: clientWhatsapp,
-        email: clientEmail || null,
-        preferredProfessionalId: chosenProf.id,
-      });
-
-      const [created] = await tx
-        .insert(appointments)
-        .values({
-          code: generateBookingCode(),
-          barbershopId: shop.id,
-          professionalId: chosenProf.id,
-          serviceId: svc.id,
-          clientId: linkedClientId,
-          serviceNameSnapshot: svc.name,
-          priceCentsSnapshot: svc.priceCents,
-          durationMinutesSnapshot: svc.durationMinutes,
-          commissionRateSnapshot: chosenProf.commissionRate,
-          cardFeeRateSnapshot: chosenProf.cardFeeRate,
-          deductCardFeeSnapshot: chosenProf.deductCardFee,
-          paymentMethod,
-          clientName,
-          clientWhatsapp,
-          clientEmail: clientEmail || null,
-          notes,
-          date,
-          startMinutes,
-          endMinutes,
-          status,
-          source,
-        })
-        .returning();
-
-      return {
-        appointment: serializePgAppointment(created, chosenProf),
-        status: 201 as const,
-      };
-    });
-  }
 
   // Firestore atomic booking (handles both explicit professionalId and auto-pick null)
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
@@ -907,130 +568,6 @@ export async function updateAppointmentOp(
   const nowParts = getZonedDateParts(new Date(), DEFAULT_TIMEZONE);
   const finConfig = resolveFinanceConfig(shop.financeConfigJson);
 
-  if (ctx.provider === 'postgres') {
-    return db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
-        .from(appointments)
-        .where(and(eq(appointments.id, appointmentId), eq(appointments.barbershopId, shop.id)))
-        .limit(1);
-      if (!existing) return { error: 'Agendamento não encontrado.', status: 404 as const };
-
-      const targetDate = d.date ?? existing.date;
-      const targetStart = d.startMinutes ?? existing.startMinutes;
-      const targetEnd = targetStart + existing.durationMinutesSnapshot;
-      const targetProfId = d.professionalId ?? existing.professionalId;
-      const isRescheduling =
-        targetDate !== existing.date ||
-        targetStart !== existing.startMinutes ||
-        targetProfId !== existing.professionalId;
-
-      let isAnticipated = false;
-      if (d.status === 'completed' && targetDate > todayKey) {
-        const reason = d.anticipationReason?.trim() ?? '';
-        if (!d.anticipate || reason.length < 5) {
-          return {
-            error:
-              'Não é permitido concluir atendimentos de datas futuras pelo fluxo convencional. Use a opção de antecipação autorizada com justificativa obrigatória.',
-            code: 'FUTURE_COMPLETION_BLOCKED' as const,
-            status: 409 as const,
-          };
-        }
-        isAnticipated = true;
-      }
-
-      if (isRescheduling) {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(${shop.id}, ${dateKeyToInt(targetDate)})`);
-        const [prof] = await tx
-          .select()
-          .from(professionals)
-          .where(and(eq(professionals.id, targetProfId), eq(professionals.barbershopId, shop.id)))
-          .limit(1);
-        if (!prof || !prof.isActive) {
-          return { error: 'Profissional indisponível.', status: 404 as const };
-        }
-        const dayAppts = await tx
-          .select()
-          .from(appointments)
-          .where(and(eq(appointments.barbershopId, shop.id), eq(appointments.date, targetDate)));
-        const ok = isProfessionalAvailable(
-          prof,
-          targetDate,
-          targetStart,
-          targetEnd,
-          shop.businessHoursJson,
-          dayAppts.map((a) => ({ ...a, status: a.status as 'pending' })),
-          existing.id,
-        );
-        if (!ok) {
-          return { error: 'O novo horário selecionado já está ocupado ou fora do expediente.', status: 409 as const };
-        }
-      }
-
-      const nextStatus = d.status ?? existing.status;
-      const [updated] = await tx
-        .update(appointments)
-        .set({
-          status: nextStatus,
-          paymentMethod: d.paymentMethod ?? existing.paymentMethod,
-          notes: d.notes ?? existing.notes,
-          date: targetDate,
-          startMinutes: targetStart,
-          endMinutes: targetEnd,
-          professionalId: targetProfId,
-          originalDate: isAnticipated ? existing.originalDate || existing.date : existing.originalDate,
-          originalStartMinutes: isAnticipated
-            ? existing.originalStartMinutes ?? existing.startMinutes
-            : existing.originalStartMinutes,
-          effectiveDate: isAnticipated
-            ? todayKey
-            : nextStatus === 'completed'
-              ? existing.effectiveDate || targetDate
-              : existing.effectiveDate,
-          effectiveStartMinutes: isAnticipated
-            ? nowParts.minutes
-            : nextStatus === 'completed'
-              ? existing.effectiveStartMinutes ?? targetStart
-              : existing.effectiveStartMinutes,
-          effectiveCompletedAt:
-            nextStatus === 'completed'
-              ? existing.effectiveCompletedAt || new Date()
-              : existing.effectiveCompletedAt,
-          anticipatedByUserId: isAnticipated ? actorUserId : existing.anticipatedByUserId,
-          anticipationReason: isAnticipated ? d.anticipationReason!.trim() : existing.anticipationReason,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(appointments.id, appointmentId), eq(appointments.barbershopId, shop.id)))
-        .returning();
-
-      const [shopRow] = await tx.select().from(barbershops).where(eq(barbershops.id, shop.id)).limit(1);
-      if (
-        finConfig.autoOpenTabOnStart &&
-        (nextStatus === 'in_progress' || nextStatus === 'awaiting_payment') &&
-        existing.status !== nextStatus &&
-        shopRow
-      ) {
-        await ensureOrderForAppointmentOp(ctx, {
-          shop,
-          appointmentId: updated.id,
-          userId: actorUserId,
-          pgTx: tx,
-        });
-      }
-
-      const [prof] = await tx
-        .select({ name: professionals.name, displayName: professionals.displayName, photoUrl: professionals.photoUrl })
-        .from(professionals)
-        .where(eq(professionals.id, updated.professionalId))
-        .limit(1);
-
-      return {
-        appointment: serializePgAppointment(updated, prof),
-        isAnticipated,
-        status: 200 as const,
-      };
-    });
-  }
 
   // Firestore path
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
@@ -1196,7 +733,6 @@ export async function updateAppointmentOp(
       };
       tx.update(apptRef, stripUndefinedFields(nextPatch));
 
-      const updatedEntity = await ctx.appointments.findById(shop.id, appointmentId);
       const profInfo = profSnap.exists
         ? {
             name: String(profSnap.data()!['name'] ?? 'Profissional'),
@@ -1205,17 +741,45 @@ export async function updateAppointmentOp(
           }
         : null;
 
+      // Build merged entity strictly from the pre-write transactional snapshot + applied patch
+      const mergedEntity: AppointmentEntity = {
+        id: Number(existing['id'] ?? appointmentId),
+        legacyId: existing['legacyId'] != null ? Number(existing['legacyId']) : Number(existing['id'] ?? appointmentId),
+        code: String(existing['code'] ?? ''),
+        barbershopId: Number(existing['barbershopId'] ?? shop.id),
+        professionalId: targetProfId,
+        serviceId: Number(existing['serviceId']),
+        clientId: existing['clientId'] != null ? Number(existing['clientId']) : null,
+        serviceNameSnapshot: String(existing['serviceNameSnapshot'] ?? 'Serviço'),
+        priceCentsSnapshot: Number(existing['priceCentsSnapshot'] ?? 0),
+        durationMinutesSnapshot: duration,
+        commissionRateSnapshot: Number(existing['commissionRateSnapshot'] ?? 50),
+        cardFeeRateSnapshot: Number(existing['cardFeeRateSnapshot'] ?? 0),
+        deductCardFeeSnapshot: Boolean(existing['deductCardFeeSnapshot'] ?? false),
+        paymentMethod: nextPatch.paymentMethod,
+        paymentStatus: (String(existing['paymentStatus'] ?? 'unpaid') as AppointmentEntity['paymentStatus']),
+        clientName: String(existing['clientName'] ?? 'Cliente'),
+        clientWhatsapp: String(existing['clientWhatsapp'] ?? ''),
+        clientEmail: (existing['clientEmail'] as string | null) ?? null,
+        notes: nextPatch.notes,
+        date: nextPatch.date,
+        startMinutes: nextPatch.startMinutes,
+        endMinutes: nextPatch.endMinutes,
+        originalDate: nextPatch.originalDate,
+        originalStartMinutes: nextPatch.originalStartMinutes,
+        effectiveDate: nextPatch.effectiveDate,
+        effectiveStartMinutes: nextPatch.effectiveStartMinutes,
+        effectiveCompletedAt: toNullableDate(nextPatch.effectiveCompletedAt),
+        anticipatedByUserId: nextPatch.anticipatedByUserId,
+        anticipationReason: nextPatch.anticipationReason,
+        status: nextPatch.status,
+        source: (existing['source'] === 'admin' ? 'admin' : 'public'),
+        createdAt: toDate(existing['createdAt']),
+        updatedAt: now,
+      };
+
       return {
-        mergedEntity: {
-          ...(updatedEntity ?? (existing as unknown as AppointmentEntity)),
-          ...nextPatch,
-          effectiveCompletedAt:
-            nextPatch.effectiveCompletedAt instanceof Date
-              ? nextPatch.effectiveCompletedAt
-              : nextPatch.effectiveCompletedAt
-                ? new Date(String(nextPatch.effectiveCompletedAt))
-                : null,
-        } as AppointmentEntity,
+        mergedEntity,
         profInfo,
         isAnticipated,
         shouldOpenTab:
@@ -1251,12 +815,6 @@ export async function removeAppointmentOp(
   barbershopId: number,
   appointmentId: number,
 ): Promise<void> {
-  if (ctx.provider === 'postgres') {
-    await db
-      .delete(appointments)
-      .where(and(eq(appointments.id, appointmentId), eq(appointments.barbershopId, barbershopId)));
-    return;
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   await driver.runTransaction(async (tx) => {

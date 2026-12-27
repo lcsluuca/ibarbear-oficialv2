@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { getApps, initializeApp, cert, type App } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { getEnvConfig } from '../../../config/env.ts';
+import { assertNonProductionFirestoreTarget } from '../../validators/databaseValidators.ts';
 import {
   ROOT_FIRESTORE_COLLECTIONS,
   BARBERSHOP_SUBCOLLECTION_SPECS,
@@ -10,7 +11,7 @@ import {
 
 /**
  * Legacy AI Studio Starter Tier provisioned Firestore target (Korte).
- * Preserved untouched — NEVER used as default or fallback in 4.0.0-beta.5 diagnostics.
+ * Preserved untouched — NEVER used as default or fallback in 4.0.0-beta.9 diagnostics.
  */
 export const OFFICIAL_FIREBASE_PROJECT_ID = 'continual-quill-37cdj';
 export const OFFICIAL_FIRESTORE_DATABASE_ID =
@@ -21,12 +22,15 @@ export const OFFICIAL_FIRESTORE_MODE = 'Native';
 export const OFFICIAL_FIRESTORE_QUOTA_MODEL = 'AI Shared Quota';
 
 /**
- * Official standalone user-owned Spark Standard target created by the owner (4.0.0-beta.5).
+ * Official standalone user-owned Spark Standard target created by the owner.
+ * Real runtime accepts ONLY `ibarbear / (default)`.
+ * Local emulator accepts ONLY `demo-ibarbear / (default)`.
  */
 export const STANDALONE_FIREBASE_PROJECT_NAME = 'iBarbear';
 export const STANDALONE_FIREBASE_PROJECT_ID = 'ibarbear';
 export const STANDALONE_FIRESTORE_DATABASE_ID = '(default)';
 export const STANDALONE_EXPECTED_REGION = 'southamerica-east1';
+export const STANDALONE_FIRESTORE_MODE = 'Native';
 export const EMULATOR_DEMO_PROJECT_ID = 'demo-ibarbear';
 
 export const PREFERRED_STANDALONE_PROJECT_NAME = STANDALONE_FIREBASE_PROJECT_NAME;
@@ -81,10 +85,10 @@ export function getRecommendedFirebaseRegions(): RegionRecommendation[] {
     },
     {
       region: 'us-west1',
-      location: 'Oregon, EUA (banco Korte atual)',
+      location: 'Oregon, EUA',
       recommended: false,
       rationale:
-        'Região do banco Enterprise Starter Tier existente (ai-studio-korte-...). Maior latência para usuários no Brasil.',
+        'Alternativa para infraestrutura hospedada na costa oeste dos EUA. Maior latência para usuários no Brasil.',
     },
   ];
 }
@@ -213,7 +217,7 @@ export function resolveNamedFirestoreTarget(options?: {
   if (!projectId) {
     throw new FirestoreConnectionConfigError(
       'DATABASE_ID_MISMATCH',
-      `FIREBASE_PROJECT_ID ausente. Configure explicitamente FIREBASE_PROJECT_ID (ex.: ${PREFERRED_STANDALONE_PROJECT_ID} para projeto Spark independente ou ${OFFICIAL_FIREBASE_PROJECT_ID} para diagnóstico Korte).`,
+      `FIREBASE_PROJECT_ID ausente. Configure explicitamente "${usesEmulator ? EMULATOR_DEMO_PROJECT_ID : STANDALONE_FIREBASE_PROJECT_ID}".`,
     );
   }
 
@@ -221,17 +225,23 @@ export function resolveNamedFirestoreTarget(options?: {
   if (!rawDatabaseId) {
     throw new FirestoreConnectionConfigError(
       'DATABASE_ID_MISMATCH',
-      'FIRESTORE_DATABASE_ID ausente. Informe explicitamente "(default)" (ibarbear Standard ou demo-ibarbear no emulador) ou o ID do banco nomeado.',
+      'FIRESTORE_DATABASE_ID ausente. Informe explicitamente "(default)".',
     );
   }
 
-  if (isDefaultDb) {
-    const isAllowedDefaultTarget =
-      usesEmulator || (projectId === STANDALONE_FIREBASE_PROJECT_ID && !cfg.isProduction);
-    if (!options?.allowDefaultDatabase || !isAllowedDefaultTarget) {
+  // Production NEVER permits emulator or divergent project/database
+  if (cfg.isProduction) {
+    assertNonProductionFirestoreTarget();
+    if (usesEmulator) {
+      throw new FirestoreConnectionConfigError(
+        'EMULATOR_ACTIVE',
+        'Emuladores Firebase são estritamente proibidos em produção.',
+      );
+    }
+    if (projectId !== STANDALONE_FIREBASE_PROJECT_ID || rawDatabaseId !== STANDALONE_FIRESTORE_DATABASE_ID) {
       throw new FirestoreConnectionConfigError(
         'DATABASE_ID_MISMATCH',
-        `FIRESTORE_DATABASE_ID="(default)" só é permitido explicitamente para o projeto "${STANDALONE_FIREBASE_PROJECT_ID}" em homologação/desenvolvimento (allowDefaultDatabase: true) ou no emulador oficial ("${EMULATOR_DEMO_PROJECT_ID}"). Recebido: projectId="${projectId}".`,
+        `Produção aceita exclusivamente "${STANDALONE_FIREBASE_PROJECT_ID} / ${STANDALONE_FIRESTORE_DATABASE_ID}". Recebido: "${projectId} / ${rawDatabaseId}".`,
       );
     }
   }
@@ -246,9 +256,34 @@ export function resolveNamedFirestoreTarget(options?: {
     if (rawDatabaseId !== OFFICIAL_FIRESTORE_DATABASE_ID) {
       throw new FirestoreConnectionConfigError(
         'DATABASE_ID_MISMATCH',
-        `Database ID divergente: recebido "${rawDatabaseId}", esperado "${OFFICIAL_FIRESTORE_DATABASE_ID}". Nunca utilize (default) ou bancos de outros aplicativos.`,
+        `Database ID divergente: recebido "${rawDatabaseId}", esperado "${OFFICIAL_FIRESTORE_DATABASE_ID}".`,
       );
     }
+  } else if (isDefaultDb) {
+    if (!options?.allowDefaultDatabase) {
+      throw new FirestoreConnectionConfigError(
+        'DATABASE_ID_MISMATCH',
+        'FIRESTORE_DATABASE_ID="(default)" exige allowDefaultDatabase: true explícito.',
+      );
+    }
+    if (usesEmulator) {
+      if (projectId !== EMULATOR_DEMO_PROJECT_ID) {
+        throw new FirestoreConnectionConfigError(
+          'DATABASE_ID_MISMATCH',
+          `Ambiente emulado aceita exclusivamente "${EMULATOR_DEMO_PROJECT_ID} / (default)". Recebido: "${projectId} / (default)".`,
+        );
+      }
+    } else if (projectId !== STANDALONE_FIREBASE_PROJECT_ID) {
+      throw new FirestoreConnectionConfigError(
+        'DATABASE_ID_MISMATCH',
+        `Ambiente real aceita exclusivamente "${STANDALONE_FIREBASE_PROJECT_ID} / (default)". Recebido: "${projectId} / (default)".`,
+      );
+    }
+  } else {
+    throw new FirestoreConnectionConfigError(
+      'DATABASE_ID_MISMATCH',
+      `Banco divergente não autorizado: "${projectId} / ${rawDatabaseId}". Esperado "${usesEmulator ? EMULATOR_DEMO_PROJECT_ID : STANDALONE_FIREBASE_PROJECT_ID} / (default)".`,
+    );
   }
 
   let authSource: FirestoreAuthSource = 'managed_adc';
@@ -736,8 +771,6 @@ export async function runFirebaseDoctor(): Promise<FirebaseDoctorReport> {
         process.env['GOOGLE_APPLICATION_CREDENTIALS']?.trim(),
       ),
       FIRESTORE_EMULATOR_HOST: Boolean(cfg.firebase.emulatorHost),
-      SQL_HOST: Boolean(cfg.sql.host),
-      SQL_DB_NAME: Boolean(cfg.sql.database),
     },
     sdkVersions: {
       firebaseAdmin: readPackageVersion('firebase-admin'),
@@ -759,10 +792,10 @@ export async function runFirebaseDoctor(): Promise<FirebaseDoctorReport> {
     },
     securityChecks: {
       noHardcodedPrivateKeyInEnvExample,
-      postgresStillDefaultProvider: !process.env['DATABASE_PROVIDER'] || cfg.databaseProvider === 'postgres',
-      productionFirestoreBlocked: true,
+      postgresStillDefaultProvider: false,
+      productionFirestoreBlocked: !cfg.allowProductionFirestore,
       leastPrivilegeStrategy:
-        'Em produção/homologação própria, usar conta de serviço dedicada (Workload Identity / Cloud Run SA ou ADC local) apenas com roles/datastore.user — nunca Owner, Editor ou a conta compartilhada ais-sandbox.',
+        'Em produção/homologação própria, usar conta de serviço dedicada do projeto ibarbear apenas com roles/datastore.user — nunca Owner, Editor ou a conta compartilhada ais-sandbox.',
     },
     connectivity,
   };

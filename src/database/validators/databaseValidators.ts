@@ -53,9 +53,9 @@ export function assertIntegerCents(value: number, fieldName: string, allowNegati
 
 export function assertNonProductionFirestoreTarget(): void {
   const cfg = getEnvConfig();
-  if (cfg.isProduction) {
+  if (cfg.isProduction && !cfg.allowProductionFirestore) {
     throw new Error(
-      'Bloqueio de segurança: operações de homologação/teste Firestore não podem escrever em ambiente de produção na Fase 1.',
+      'Bloqueio de segurança: produção com Firebase Firestore aguarda liberação explícita após homologação oficial (ALLOW_PRODUCTION_FIRESTORE=true).',
     );
   }
 }

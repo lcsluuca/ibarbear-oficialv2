@@ -88,6 +88,32 @@ export default function App() {
     restoredOnce.current = true;
     let mounted = true;
 
+    if (!auth) {
+      const currentPath = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (currentPath === '/app' || currentPath === '/onboarding') {
+        apiRequest<WorkspacePayload>('/api/workspace', { requireAuth: true })
+          .then((data) => {
+            if (mounted) {
+              setWorkspaceUnavailable(null);
+              setWorkspace(data);
+            }
+          })
+          .catch((err) => {
+            if (mounted && err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
+              setWorkspaceUnavailable(err.message);
+            }
+          })
+          .finally(() => {
+            if (mounted) setAuthReady(true);
+          });
+      } else {
+        setAuthReady(true);
+      }
+      return () => {
+        mounted = false;
+      };
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       try {
         if (fbUser) {
@@ -168,7 +194,7 @@ export default function App() {
       // Ignore logout network error
     }
     try {
-      if (auth.currentUser) await firebaseLogOut();
+      if (auth?.currentUser) await firebaseLogOut();
     } catch {
       // Ignore Firebase sign-out error
     }

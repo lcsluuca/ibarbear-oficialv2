@@ -754,7 +754,7 @@ export interface TelemetryRepository {
 }
 
 export interface DatabaseContext {
-  provider: 'postgres' | 'firestore';
+  provider: 'firestore';
   readonly firestoreDriver?: FirestoreDriver;
   users: UserRepository;
   barbershops: BarbershopRepository;

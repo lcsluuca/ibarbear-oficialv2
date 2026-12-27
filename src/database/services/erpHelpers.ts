@@ -1,42 +1,15 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, gte, inArray, lte, ne, sql } from 'drizzle-orm';
-import { db } from '../../db/index.ts';
+import { addDays, DEFAULT_TIMEZONE, getTodayKeyInZone } from '../../utils/scheduling.ts';
 import {
-  appointments,
-  auditLogs,
-  barbershops,
-  cashMovements,
-  cashRegisters,
-  clients,
-  commissionPayouts,
-  commissionRules,
-  expenseCategories,
-  financialEntries,
-  financialGoals,
-  giftCards,
-  integrityReports,
-  orderItems,
-  orderPayments,
-  orders,
-  products,
-  professionals,
-  services,
-  stockMovements,
-  teamMembers,
-} from '../../db/schema.ts';
-import {
+  OWNER_PERMISSIONS,
   buildNextRecurrenceDates,
   calculateCashRegisterTotals,
-  currentMonthRange,
-  DEFAULT_EXPENSE_CATEGORIES,
   evaluateCashClosingAlerts,
-  OWNER_PERMISSIONS,
   resolveCommissionForItem,
   resolveEffectivePermissions,
   resolveFinanceConfig,
   roundCents,
 } from '../../utils/erpFinance.ts';
-import { addDays, DEFAULT_TIMEZONE, getTodayKeyInZone } from '../../utils/scheduling.ts';
 import type {
   CashClosingAlert,
   CashMovement,
@@ -65,58 +38,9 @@ import { stripUndefinedFields, toDate, toIntegerCents, toNullableDate } from '..
 import { ConflictError, NotFoundError, ValidationError } from '../validators/databaseValidators.ts';
 import type { IntegrityDataset } from '../../utils/integrityChecks.ts';
 
-export type PgTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export function makeErpCode(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-}
-
-export function serializePgCashRegister(r: typeof cashRegisters.$inferSelect): CashRegister {
-  return {
-    id: r.id,
-    barbershopId: r.barbershopId,
-    code: r.code,
-    status: r.status === 'closed' ? 'closed' : 'open',
-    openedByUserId: r.openedByUserId,
-    openedByName: r.openedByName,
-    openedAt: r.openedAt.toISOString(),
-    openingBalanceCents: r.openingBalanceCents,
-    openingNotes: r.openingNotes,
-    closedByUserId: r.closedByUserId,
-    closedByName: r.closedByName,
-    closedAt: r.closedAt ? r.closedAt.toISOString() : null,
-    expectedCashCents: r.expectedCashCents,
-    countedCashCents: r.countedCashCents,
-    divergenceCents: r.divergenceCents,
-    divergenceReason: r.divergenceReason,
-    blindMode: Boolean(r.blindMode),
-    denominationsJson: (r.denominationsJson as Record<string, number> | null) ?? null,
-    alertsSnapshotJson: (r.alertsSnapshotJson as CashClosingAlert[] | null) ?? null,
-    approvedByUserId: r.approvedByUserId ?? null,
-    approvedByName: r.approvedByName ?? null,
-    summaryJson: (r.summaryJson as Record<string, unknown> | null) ?? null,
-  };
-}
-
-export function serializePgCashMovement(m: typeof cashMovements.$inferSelect): CashMovement {
-  return {
-    id: m.id,
-    barbershopId: m.barbershopId,
-    cashRegisterId: m.cashRegisterId,
-    type: m.type as CashMovement['type'],
-    method: m.method as PaymentMethod,
-    amountCents: m.amountCents,
-    netAmountCents: m.netAmountCents,
-    feeCents: m.feeCents,
-    settled: m.settled,
-    reason: m.reason,
-    originOrDest: m.originOrDest,
-    referenceType: m.referenceType,
-    referenceId: m.referenceId,
-    createdByUserId: m.createdByUserId,
-    createdByName: m.createdByName,
-    createdAt: m.createdAt.toISOString(),
-  };
 }
 
 export function mapFsCashRegister(
@@ -181,25 +105,6 @@ export async function ensureDefaultExpenseCategoriesOp(
   ctx: DatabaseContext,
   barbershopId: number,
 ): Promise<void> {
-  if (ctx.provider === 'postgres') {
-    const existing = await db
-      .select({ id: expenseCategories.id })
-      .from(expenseCategories)
-      .where(eq(expenseCategories.barbershopId, barbershopId))
-      .limit(1);
-    if (existing.length > 0) return;
-
-    await db.insert(expenseCategories).values(
-      DEFAULT_EXPENSE_CATEGORIES.map((c) => ({
-        barbershopId,
-        name: c.name,
-        type: c.type,
-        isDefault: true,
-        color: c.color,
-      })),
-    );
-    return;
-  }
 
   await ctx.financial.ensureDefaultCategories(barbershopId);
 }
@@ -219,31 +124,6 @@ export async function resolveCallerRoleAndPermsOp(
     return { role: 'owner', permissions: { ...OWNER_PERMISSIONS }, config, professionalId: null };
   }
 
-  if (ctx.provider === 'postgres') {
-    const [member] = await db
-      .select()
-      .from(teamMembers)
-      .where(
-        and(
-          eq(teamMembers.barbershopId, shop.id),
-          eq(teamMembers.userId, authUserId ?? -1),
-          eq(teamMembers.isActive, true),
-        ),
-      )
-      .limit(1);
-    if (!member) {
-      return { role: 'owner', permissions: { ...OWNER_PERMISSIONS }, config, professionalId: null };
-    }
-    const validRoles: TeamRole[] = ['manager', 'financial', 'auditor', 'reception', 'barber'];
-    const role: TeamRole = validRoles.includes(member.role as TeamRole)
-      ? (member.role as TeamRole)
-      : 'reception';
-    const permissions =
-      role === 'owner'
-        ? { ...OWNER_PERMISSIONS }
-        : resolveEffectivePermissions(role, config, member.permissionsJson as Partial<PermissionMatrix> | null);
-    return { role, permissions, config, professionalId: member.professionalId ?? null };
-  }
 
   const members = await ctx.team.listByShop(shop.id);
   const member = members.find((m) => m.userId === (authUserId ?? -1) && m.isActive);
@@ -266,127 +146,6 @@ export async function fetchFullOrdersOp(
   barbershopId: number,
   filterOrderId?: number,
 ): Promise<OrderRecord[]> {
-  if (ctx.provider === 'postgres') {
-    const orderRows = await db
-      .select()
-      .from(orders)
-      .where(
-        filterOrderId
-          ? and(eq(orders.barbershopId, barbershopId), eq(orders.id, filterOrderId))
-          : eq(orders.barbershopId, barbershopId),
-      )
-      .orderBy(desc(orders.createdAt));
-    if (orderRows.length === 0) return [];
-    const ids = orderRows.map((o) => o.id);
-    const [itemRows, payRows, profRows] = await Promise.all([
-      db
-        .select()
-        .from(orderItems)
-        .where(and(eq(orderItems.barbershopId, barbershopId), inArray(orderItems.orderId, ids)))
-        .orderBy(orderItems.id),
-      db
-        .select()
-        .from(orderPayments)
-        .where(and(eq(orderPayments.barbershopId, barbershopId), inArray(orderPayments.orderId, ids)))
-        .orderBy(orderPayments.id),
-      db
-        .select({ id: professionals.id, name: professionals.name, displayName: professionals.displayName })
-        .from(professionals)
-        .where(eq(professionals.barbershopId, barbershopId)),
-    ]);
-    const profMap = new Map(profRows.map((p) => [p.id, p.displayName?.trim() || p.name]));
-    const itemsByOrder = new Map<number, typeof itemRows>();
-    for (const it of itemRows) {
-      const arr = itemsByOrder.get(it.orderId) ?? [];
-      arr.push(it);
-      itemsByOrder.set(it.orderId, arr);
-    }
-    const paysByOrder = new Map<number, typeof payRows>();
-    for (const p of payRows) {
-      const arr = paysByOrder.get(p.orderId) ?? [];
-      arr.push(p);
-      paysByOrder.set(p.orderId, arr);
-    }
-    return orderRows.map((o) => ({
-      id: o.id,
-      barbershopId: o.barbershopId,
-      code: o.code,
-      type: o.type === 'pos' ? 'pos' : 'tab',
-      status: o.status as OrderRecord['status'],
-      clientId: o.clientId,
-      clientName: o.clientName,
-      appointmentId: o.appointmentId,
-      professionalId: o.professionalId,
-      professionalName: o.professionalId ? (profMap.get(o.professionalId) ?? null) : null,
-      subtotalCents: o.subtotalCents,
-      discountCents: o.discountCents,
-      discountReason: o.discountReason,
-      discountApprovedByUserId: o.discountApprovedByUserId ?? null,
-      discountApprovedByName: o.discountApprovedByName ?? null,
-      discountApprovalJson: (o.discountApprovalJson as DiscountApprovalAudit | null) ?? null,
-      surchargeCents: o.surchargeCents ?? 0,
-      tipCents: o.tipCents,
-      taxCents: o.taxCents,
-      totalCents: o.totalCents,
-      paidCents: o.paidCents,
-      refundedCents: o.refundedCents ?? 0,
-      balanceCents: o.balanceCents,
-      correlationId: o.correlationId ?? null,
-      notes: o.notes,
-      cancelReason: o.cancelReason,
-      effectiveDate: o.effectiveDate,
-      paidAt: o.paidAt ? o.paidAt.toISOString() : null,
-      createdAt: o.createdAt.toISOString(),
-      updatedAt: o.updatedAt.toISOString(),
-      items: (itemsByOrder.get(o.id) ?? []).map((it) => ({
-        id: it.id,
-        orderId: it.orderId,
-        itemType: it.itemType === 'product' ? 'product' : 'service',
-        serviceId: it.serviceId,
-        productId: it.productId,
-        professionalId: it.professionalId,
-        professionalName: it.professionalId ? (profMap.get(it.professionalId) ?? null) : null,
-        descriptionSnapshot: it.descriptionSnapshot,
-        quantity: it.quantity,
-        unitPriceCents: it.unitPriceCents,
-        costCentsSnapshot: it.costCentsSnapshot,
-        discountCents: it.discountCents,
-        totalCents: it.totalCents,
-        commissionRateSnapshot: it.commissionRateSnapshot,
-        commissionFixedCents: it.commissionFixedCents,
-        commissionCents: it.commissionCents,
-        commissionRuleSource: it.commissionRuleSource,
-        returnedQuantity: it.returnedQuantity,
-        restockedQuantity: it.restockedQuantity,
-      })),
-      payments: (paysByOrder.get(o.id) ?? []).map((p) => ({
-        id: p.id,
-        orderId: p.orderId,
-        cashRegisterId: p.cashRegisterId,
-        method: p.method as PaymentMethod,
-        amountCents: p.amountCents,
-        appliedPaymentCents: p.appliedPaymentCents && p.appliedPaymentCents > 0 ? p.appliedPaymentCents : p.amountCents,
-        tenderedCents: p.tenderedCents,
-        changeCents: p.changeCents,
-        refundedCents: p.refundedCents ?? 0,
-        correlationId: p.correlationId ?? null,
-        cardBrand: p.cardBrand,
-        cardAcquirer: p.cardAcquirer,
-        installments: p.installments,
-        feeRateBps: p.feeRateBps,
-        anticipationFeeBps: p.anticipationFeeBps,
-        feeCents: p.feeCents,
-        netAmountCents: p.netAmountCents,
-        settlementDays: p.settlementDays,
-        expectedSettlementDate: p.expectedSettlementDate,
-        settlementStatus: p.settlementStatus === 'pending' ? 'pending' : 'settled',
-        origin: p.origin === 'provider' ? 'provider' : 'manual',
-        status: p.status === 'refunded' ? 'refunded' : 'active',
-        refundReason: p.refundReason,
-        paidAt: p.paidAt.toISOString(),
-      })),
-    }));
-  }
 
   // Firestore path
   if (filterOrderId !== undefined) {
@@ -432,54 +191,6 @@ export async function fetchEntriesWithCategoriesOp(
   await ensureDefaultExpenseCategoriesOp(ctx, barbershopId);
   const today = getTodayKeyInZone(DEFAULT_TIMEZONE);
 
-  if (ctx.provider === 'postgres') {
-    const [rows, cats] = await Promise.all([
-      db
-        .select()
-        .from(financialEntries)
-        .where(eq(financialEntries.barbershopId, barbershopId))
-        .orderBy(desc(financialEntries.dueDate), desc(financialEntries.id)),
-      db.select().from(expenseCategories).where(eq(expenseCategories.barbershopId, barbershopId)),
-    ]);
-    const catMap = new Map(cats.map((c) => [c.id, c]));
-    return rows.map((e) => {
-      const cat = e.categoryId ? catMap.get(e.categoryId) : undefined;
-      let status = e.status as FinancialEntry['status'];
-      if ((status === 'pending' || status === 'partial') && e.dueDate < today) {
-        status = 'overdue';
-      }
-      return {
-        id: e.id,
-        barbershopId: e.barbershopId,
-        kind: e.kind === 'receivable' ? 'receivable' : 'payable',
-        categoryId: e.categoryId,
-        categoryName: cat?.name ?? null,
-        categoryType: (cat?.type as FinancialEntry['categoryType']) ?? null,
-        description: e.description,
-        counterparty: e.counterparty,
-        amountCents: e.amountCents,
-        paidAmountCents: e.paidAmountCents,
-        interestCents: e.interestCents,
-        fineCents: e.fineCents,
-        discountCents: e.discountCents,
-        competenceDate: e.competenceDate,
-        dueDate: e.dueDate,
-        paidDate: e.paidDate,
-        paymentMethod: (e.paymentMethod as PaymentMethod | null) ?? null,
-        recurrence: e.recurrence as FinancialEntry['recurrence'],
-        recurrenceGroupId: e.recurrenceGroupId,
-        recurrenceSeq: e.recurrenceSeq,
-        status,
-        orderId: e.orderId,
-        appointmentId: e.appointmentId,
-        cashRegisterId: e.cashRegisterId,
-        receiptUrl: e.receiptUrl,
-        notes: e.notes,
-        isSystemGenerated: e.isSystemGenerated,
-        createdAt: e.createdAt.toISOString(),
-      };
-    });
-  }
 
   const [rows, cats] = await Promise.all([
     ctx.financial.listEntries(barbershopId),
@@ -509,110 +220,9 @@ export async function ensureOrderForAppointmentOp(
     shop: BarbershopEntity;
     appointmentId: number;
     userId: number | null;
-    pgTx?: PgTx;
   },
 ): Promise<{ id: number } | null> {
-  const { shop, appointmentId, userId, pgTx } = params;
-  if (ctx.provider === 'postgres') {
-    const runner = async (tx: PgTx) => {
-      const [appt] = await tx
-        .select()
-        .from(appointments)
-        .where(and(eq(appointments.id, appointmentId), eq(appointments.barbershopId, shop.id)))
-        .limit(1);
-      if (!appt) return null;
-
-      const [existing] = await tx
-        .select({ id: orders.id })
-        .from(orders)
-        .where(and(eq(orders.barbershopId, shop.id), eq(orders.appointmentId, appt.id), ne(orders.status, 'canceled')))
-        .limit(1);
-      if (existing) return existing;
-
-      const config = resolveFinanceConfig(shop.financeConfigJson);
-      const rulesRaw = await tx
-        .select()
-        .from(commissionRules)
-        .where(and(eq(commissionRules.barbershopId, shop.id), eq(commissionRules.isActive, true)));
-      const rules: CommissionRule[] = rulesRaw.map((r) => ({
-        ...r,
-        itemType: r.itemType === 'product' ? 'product' : 'service',
-        ruleType: r.ruleType === 'fixed' ? 'fixed' : 'percent',
-        progressiveTiersJson: (r.progressiveTiersJson as ProgressiveTier[]) ?? [],
-        dayKeysJson: (r.dayKeysJson as DayKey[]) ?? [],
-        createdAt: r.createdAt.toISOString(),
-      }));
-
-      const [created] = await tx
-        .insert(orders)
-        .values({
-          barbershopId: shop.id,
-          code: makeErpCode('CMD'),
-          type: 'tab',
-          status: appt.status === 'awaiting_payment' ? 'awaiting_payment' : 'in_progress',
-          clientId: appt.clientId ?? null,
-          clientName: appt.clientName,
-          appointmentId: appt.id,
-          professionalId: appt.professionalId,
-          subtotalCents: appt.priceCentsSnapshot,
-          discountCents: 0,
-          discountReason: '',
-          tipCents: 0,
-          taxCents: 0,
-          totalCents: appt.priceCentsSnapshot,
-          paidCents: 0,
-          balanceCents: appt.priceCentsSnapshot,
-          notes: appt.notes || '',
-          openedByUserId: userId,
-          effectiveDate: appt.effectiveDate || appt.date,
-        })
-        .returning({ id: orders.id });
-
-      const [prof] = await tx
-        .select()
-        .from(professionals)
-        .where(eq(professionals.id, appt.professionalId))
-        .limit(1);
-      const [svc] = await tx
-        .select()
-        .from(services)
-        .where(eq(services.id, appt.serviceId))
-        .limit(1);
-      const timeHHMM = `${String(Math.floor(appt.startMinutes / 60)).padStart(2, '0')}:${String(appt.startMinutes % 60).padStart(2, '0')}`;
-      const comm = resolveCommissionForItem({
-        itemType: 'service',
-        itemTotalCents: appt.priceCentsSnapshot,
-        quantity: 1,
-        professional: prof ?? null,
-        service: svc ?? null,
-        rules,
-        defaultProductCommissionRate: config.defaultProductCommissionRate,
-        dateKey: appt.date,
-        timeHHMM,
-      });
-
-      await tx.insert(orderItems).values({
-        barbershopId: shop.id,
-        orderId: created.id,
-        itemType: 'service',
-        serviceId: appt.serviceId,
-        productId: null,
-        professionalId: appt.professionalId,
-        descriptionSnapshot: appt.serviceNameSnapshot,
-        quantity: 1,
-        unitPriceCents: appt.priceCentsSnapshot,
-        costCentsSnapshot: 0,
-        discountCents: 0,
-        totalCents: appt.priceCentsSnapshot,
-        commissionRateSnapshot: comm.ratePercent,
-        commissionFixedCents: comm.fixedCents,
-        commissionCents: comm.commissionCents,
-        commissionRuleSource: comm.source,
-      });
-      return created;
-    };
-    return pgTx ? runner(pgTx) : db.transaction(runner);
-  }
+  const { shop, appointmentId, userId } = params;
 
   // Firestore path
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
@@ -776,14 +386,6 @@ export async function listCashRegistersOp(
   ctx: DatabaseContext,
   barbershopId: number,
 ): Promise<CashRegister[]> {
-  if (ctx.provider === 'postgres') {
-    const rows = await db
-      .select()
-      .from(cashRegisters)
-      .where(eq(cashRegisters.barbershopId, barbershopId))
-      .orderBy(desc(cashRegisters.openedAt));
-    return rows.map(serializePgCashRegister);
-  }
   return ctx.cashRegisters.listByShop(barbershopId, 100);
 }
 
@@ -791,26 +393,6 @@ export async function getCurrentCashRegisterOp(
   ctx: DatabaseContext,
   barbershopId: number,
 ): Promise<{ register: CashRegister | null; movements: CashMovement[]; totals: ReturnType<typeof calculateCashRegisterTotals> | null }> {
-  if (ctx.provider === 'postgres') {
-    const [openReg] = await db
-      .select()
-      .from(cashRegisters)
-      .where(and(eq(cashRegisters.barbershopId, barbershopId), eq(cashRegisters.status, 'open')))
-      .orderBy(desc(cashRegisters.openedAt))
-      .limit(1);
-    if (!openReg) return { register: null, movements: [], totals: null };
-    const movs = await db
-      .select()
-      .from(cashMovements)
-      .where(and(eq(cashMovements.cashRegisterId, openReg.id), eq(cashMovements.barbershopId, barbershopId)))
-      .orderBy(cashMovements.createdAt);
-    const serialized = movs.map(serializePgCashMovement);
-    return {
-      register: serializePgCashRegister(openReg),
-      movements: serialized,
-      totals: calculateCashRegisterTotals(serialized, openReg.openingBalanceCents),
-    };
-  }
 
   const openReg = await ctx.cashRegisters.findOpen(barbershopId);
   if (!openReg) return { register: null, movements: [], totals: null };
@@ -827,25 +409,6 @@ export async function getCashRegisterMovementsOp(
   barbershopId: number,
   cashRegisterId: number,
 ): Promise<{ register: CashRegister; movements: CashMovement[]; totals: ReturnType<typeof calculateCashRegisterTotals> } | null> {
-  if (ctx.provider === 'postgres') {
-    const [reg] = await db
-      .select()
-      .from(cashRegisters)
-      .where(and(eq(cashRegisters.id, cashRegisterId), eq(cashRegisters.barbershopId, barbershopId)))
-      .limit(1);
-    if (!reg) return null;
-    const movs = await db
-      .select()
-      .from(cashMovements)
-      .where(and(eq(cashMovements.cashRegisterId, reg.id), eq(cashMovements.barbershopId, barbershopId)))
-      .orderBy(cashMovements.createdAt);
-    const serialized = movs.map(serializePgCashMovement);
-    return {
-      register: serializePgCashRegister(reg),
-      movements: serialized,
-      totals: calculateCashRegisterTotals(serialized, reg.openingBalanceCents),
-    };
-  }
 
   const reg = await ctx.cashRegisters.findById(barbershopId, cashRegisterId);
   if (!reg) return null;
@@ -867,48 +430,6 @@ export async function openCashRegisterOp(
     openingNotes: string;
   },
 ): Promise<CashRegister> {
-  if (ctx.provider === 'postgres') {
-    const reg = await db.transaction(async (tx) => {
-      const [existingOpen] = await tx
-        .select({ id: cashRegisters.id })
-        .from(cashRegisters)
-        .where(and(eq(cashRegisters.barbershopId, params.barbershopId), eq(cashRegisters.status, 'open')))
-        .limit(1);
-      if (existingOpen) {
-        throw Object.assign(new Error('Já existe um caixa aberto para este estabelecimento.'), { status: 409 });
-      }
-      const [created] = await tx
-        .insert(cashRegisters)
-        .values({
-          barbershopId: params.barbershopId,
-          code: makeErpCode('CXA'),
-          status: 'open',
-          openedByUserId: params.userId,
-          openedByName: params.userName,
-          openingBalanceCents: params.openingBalanceCents,
-          openingNotes: params.openingNotes,
-          expectedCashCents: params.openingBalanceCents,
-        })
-        .returning();
-
-      await tx.insert(cashMovements).values({
-        barbershopId: params.barbershopId,
-        cashRegisterId: created.id,
-        type: 'opening',
-        method: 'cash',
-        amountCents: params.openingBalanceCents,
-        netAmountCents: params.openingBalanceCents,
-        feeCents: 0,
-        settled: true,
-        reason: 'Saldo inicial de abertura',
-        originOrDest: 'Fundo de caixa',
-        createdByUserId: params.userId,
-        createdByName: params.userName,
-      });
-      return created;
-    });
-    return serializePgCashRegister(reg);
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -995,55 +516,6 @@ export async function recordCashMovementOp(
     idempotencyKey?: string;
   },
 ): Promise<CashMovement> {
-  if (ctx.provider === 'postgres') {
-    const mov = await db.transaction(async (tx) => {
-      const [reg] = await tx
-        .select()
-        .from(cashRegisters)
-        .where(and(eq(cashRegisters.id, params.cashRegisterId), eq(cashRegisters.barbershopId, params.barbershopId)))
-        .limit(1);
-      if (!reg) throw Object.assign(new Error('Caixa não encontrado.'), { status: 404 });
-      if (reg.status !== 'open') {
-        throw Object.assign(new Error('Não é possível movimentar um caixa já fechado.'), { status: 409 });
-      }
-      if (params.idempotencyKey) {
-        const [dup] = await tx
-          .select()
-          .from(cashMovements)
-          .where(eq(cashMovements.idempotencyKey, params.idempotencyKey))
-          .limit(1);
-        if (dup) return dup;
-      }
-
-      const [created] = await tx
-        .insert(cashMovements)
-        .values({
-          barbershopId: params.barbershopId,
-          cashRegisterId: reg.id,
-          type: params.type,
-          method: params.type === 'bleed' || params.type === 'supply' ? 'cash' : params.method,
-          amountCents: params.amountCents,
-          netAmountCents: params.amountCents,
-          feeCents: 0,
-          settled: params.method !== 'pending',
-          reason: params.reason,
-          originOrDest: params.originOrDest,
-          idempotencyKey: params.idempotencyKey ?? null,
-          createdByUserId: params.userId,
-          createdByName: params.userName,
-        })
-        .returning();
-
-      const allMovs = await tx.select().from(cashMovements).where(eq(cashMovements.cashRegisterId, reg.id));
-      const totals = calculateCashRegisterTotals(allMovs.map(serializePgCashMovement), reg.openingBalanceCents);
-      await tx
-        .update(cashRegisters)
-        .set({ expectedCashCents: totals.expectedPhysicalCashCents })
-        .where(eq(cashRegisters.id, reg.id));
-      return created;
-    });
-    return serializePgCashMovement(mov);
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -1128,73 +600,6 @@ export async function closeCashRegisterOp(
     denominationsJson: Record<string, number> | null;
   },
 ): Promise<CashRegister> {
-  if (ctx.provider === 'postgres') {
-    const closed = await db.transaction(async (tx) => {
-      const [reg] = await tx
-        .select()
-        .from(cashRegisters)
-        .where(and(eq(cashRegisters.id, params.cashRegisterId), eq(cashRegisters.barbershopId, params.barbershopId)))
-        .for('update')
-        .limit(1);
-      if (!reg) throw Object.assign(new Error('Caixa não encontrado.'), { status: 404 });
-      if (reg.status !== 'open') {
-        throw Object.assign(new Error('Este caixa já está fechado.'), { status: 409 });
-      }
-      const allMovs = await tx.select().from(cashMovements).where(eq(cashMovements.cashRegisterId, reg.id));
-      const openOrds = await tx
-        .select({ totalCents: orders.totalCents, balanceCents: orders.balanceCents })
-        .from(orders)
-        .where(
-          and(
-            eq(orders.barbershopId, params.barbershopId),
-            inArray(orders.status, ['open', 'in_progress', 'awaiting_payment', 'partial']),
-          ),
-        );
-      const serializedMovs = allMovs.map(serializePgCashMovement);
-      const totals = calculateCashRegisterTotals(serializedMovs, reg.openingBalanceCents);
-      const divergenceCents = params.countedCashCents - totals.expectedPhysicalCashCents;
-      const reason = params.divergenceReason.trim();
-      if (divergenceCents !== 0 && reason.length < 3) {
-        throw Object.assign(
-          new Error('Há divergência no fechamento. Informe uma justificativa obrigatória.'),
-          { status: 400 },
-        );
-      }
-
-      const alerts = evaluateCashClosingAlerts({
-        expectedCashCents: totals.expectedPhysicalCashCents,
-        countedCashCents: params.countedCashCents,
-        openingBalanceCents: reg.openingBalanceCents,
-        openOrdersCount: openOrds.length,
-        openOrdersTotalCents: openOrds.reduce((a, o) => a + o.balanceCents, 0),
-        movements: serializedMovs,
-        pendingSettlementCents: totals.unsettledPendingCents,
-      });
-
-      const [updated] = await tx
-        .update(cashRegisters)
-        .set({
-          status: 'closed',
-          closedByUserId: params.userId,
-          closedByName: params.userName,
-          closedAt: new Date(),
-          expectedCashCents: totals.expectedPhysicalCashCents,
-          countedCashCents: params.countedCashCents,
-          divergenceCents,
-          divergenceReason: divergenceCents !== 0 ? reason : null,
-          blindMode: params.blindMode,
-          denominationsJson: params.denominationsJson,
-          alertsSnapshotJson: alerts,
-          approvedByUserId: divergenceCents !== 0 && params.canApproveDivergence ? params.userId : null,
-          approvedByName: divergenceCents !== 0 && params.canApproveDivergence ? params.userName : null,
-          summaryJson: totals as unknown as Record<string, unknown>,
-        })
-        .where(and(eq(cashRegisters.id, reg.id), eq(cashRegisters.barbershopId, params.barbershopId)))
-        .returning();
-      return updated;
-    });
-    return serializePgCashRegister(closed);
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -1270,33 +675,6 @@ export async function adjustCashRegisterOp(
     reason: string;
   },
 ): Promise<CashMovement> {
-  if (ctx.provider === 'postgres') {
-    const [reg] = await db
-      .select()
-      .from(cashRegisters)
-      .where(and(eq(cashRegisters.id, params.cashRegisterId), eq(cashRegisters.barbershopId, params.barbershopId)))
-      .limit(1);
-    if (!reg) throw Object.assign(new Error('Caixa não encontrado.'), { status: 404 });
-
-    const [mov] = await db
-      .insert(cashMovements)
-      .values({
-        barbershopId: params.barbershopId,
-        cashRegisterId: reg.id,
-        type: 'adjustment',
-        method: 'cash',
-        amountCents: params.amountCents,
-        netAmountCents: params.amountCents,
-        feeCents: 0,
-        settled: true,
-        reason: `Ajuste pós-fechamento: ${params.reason}`,
-        originOrDest: 'Correção auditada',
-        createdByUserId: params.userId,
-        createdByName: params.userName,
-      })
-      .returning();
-    return serializePgCashMovement(mov);
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -1361,49 +739,6 @@ export async function createFinancialEntriesOp(
   const compDates = buildNextRecurrenceDates(params.competenceDate, params.recurrence, count);
   const groupId = count > 1 ? `REC-${crypto.randomBytes(4).toString('hex').toUpperCase()}` : null;
 
-  if (ctx.provider === 'postgres') {
-    const created = await db.transaction(async (tx) => {
-      if (params.idempotencyKey) {
-        const [dup] = await tx
-          .select()
-          .from(financialEntries)
-          .where(eq(financialEntries.idempotencyKey, params.idempotencyKey))
-          .limit(1);
-        if (dup) return [dup];
-      }
-      const inserted: (typeof financialEntries.$inferSelect)[] = [];
-      for (let i = 0; i < dueDates.length; i++) {
-        const paidNow = params.paidImmediately && i === 0;
-        const [row] = await tx
-          .insert(financialEntries)
-          .values({
-            barbershopId: params.barbershopId,
-            kind: params.kind,
-            categoryId: params.categoryId,
-            description: count > 1 ? `${params.description} (${i + 1}/${count})` : params.description,
-            counterparty: params.counterparty,
-            amountCents: params.amountCents,
-            paidAmountCents: paidNow ? params.amountCents : 0,
-            competenceDate: compDates[i] ?? params.competenceDate,
-            dueDate: dueDates[i],
-            paidDate: paidNow ? params.dueDate : null,
-            paymentMethod: params.paymentMethod,
-            recurrence: params.recurrence,
-            recurrenceGroupId: groupId,
-            recurrenceSeq: i + 1,
-            status: paidNow ? 'paid' : 'pending',
-            notes: params.notes,
-            isSystemGenerated: false,
-            idempotencyKey: i === 0 ? (params.idempotencyKey ?? null) : null,
-            createdByUserId: params.userId,
-          })
-          .returning();
-        inserted.push(row);
-      }
-      return inserted;
-    });
-    return created.map((e) => ({ ...e, createdAt: e.createdAt.toISOString() }));
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -1485,82 +820,6 @@ export async function payFinancialEntryOp(
     registerInCash: boolean;
   },
 ): Promise<Record<string, unknown>> {
-  if (ctx.provider === 'postgres') {
-    const updated = await db.transaction(async (tx) => {
-      const [entry] = await tx
-        .select()
-        .from(financialEntries)
-        .where(and(eq(financialEntries.id, params.entryId), eq(financialEntries.barbershopId, params.barbershopId)))
-        .for('update')
-        .limit(1);
-      if (!entry) throw Object.assign(new Error('Lançamento não encontrado.'), { status: 404 });
-      if (entry.status === 'canceled') {
-        throw Object.assign(new Error('Não é possível dar baixa em lançamento cancelado.'), { status: 409 });
-      }
-
-      const nextInterest = entry.interestCents + params.interestCents;
-      const nextFine = entry.fineCents + params.fineCents;
-      const nextDiscount = entry.discountCents + params.discountCents;
-      const nextPaid = entry.paidAmountCents + params.amountCents;
-      const totalDue = Math.max(0, entry.amountCents + nextInterest + nextFine - nextDiscount);
-      if (nextPaid > totalDue) {
-        throw Object.assign(new Error('Valor da baixa excede o saldo devedor do título.'), { status: 409 });
-      }
-      const nextStatus = nextPaid >= totalDue ? 'paid' : 'partial';
-
-      let cashRegId = entry.cashRegisterId;
-      if (params.registerInCash) {
-        const [openReg] = await tx
-          .select()
-          .from(cashRegisters)
-          .where(and(eq(cashRegisters.barbershopId, params.barbershopId), eq(cashRegisters.status, 'open')))
-          .limit(1);
-        if (openReg) {
-          cashRegId = openReg.id;
-          await tx.insert(cashMovements).values({
-            barbershopId: params.barbershopId,
-            cashRegisterId: openReg.id,
-            type: entry.kind === 'receivable' ? 'manual_in' : 'manual_out',
-            method: params.paymentMethod,
-            amountCents: params.amountCents,
-            netAmountCents: params.amountCents,
-            feeCents: 0,
-            settled: true,
-            reason: `${entry.kind === 'receivable' ? 'Recebimento' : 'Pagamento'}: ${entry.description}`,
-            originOrDest: entry.counterparty,
-            referenceType: 'financial_entry',
-            referenceId: String(entry.id),
-            createdByUserId: params.userId,
-            createdByName: params.userName,
-          });
-          const allMovs = await tx.select().from(cashMovements).where(eq(cashMovements.cashRegisterId, openReg.id));
-          const totals = calculateCashRegisterTotals(allMovs.map(serializePgCashMovement), openReg.openingBalanceCents);
-          await tx
-            .update(cashRegisters)
-            .set({ expectedCashCents: totals.expectedPhysicalCashCents })
-            .where(eq(cashRegisters.id, openReg.id));
-        }
-      }
-
-      const [saved] = await tx
-        .update(financialEntries)
-        .set({
-          paidAmountCents: nextPaid,
-          interestCents: nextInterest,
-          fineCents: nextFine,
-          discountCents: nextDiscount,
-          paidDate: params.paidDate,
-          paymentMethod: params.paymentMethod,
-          status: nextStatus,
-          cashRegisterId: cashRegId,
-          updatedAt: new Date(),
-        })
-        .where(eq(financialEntries.id, entry.id))
-        .returning();
-      return saved;
-    });
-    return { ...updated, createdAt: updated.createdAt.toISOString() };
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -1682,93 +941,6 @@ export async function closeCommissionPayoutOp(
   const todayKey = getTodayKeyInZone(DEFAULT_TIMEZONE);
   const netPayoutCents = Math.max(0, params.commissionCents - params.advanceCents);
 
-  if (ctx.provider === 'postgres') {
-    const payout = await db.transaction(async (tx) => {
-      await tx
-        .select({ id: barbershops.id })
-        .from(barbershops)
-        .where(eq(barbershops.id, params.barbershopId))
-        .for('update');
-      const existingPayouts = await tx
-        .select({ itemIdsJson: commissionPayouts.itemIdsJson })
-        .from(commissionPayouts)
-        .where(and(eq(commissionPayouts.barbershopId, params.barbershopId), ne(commissionPayouts.status, 'canceled')));
-      const alreadyPaid = new Set<string>();
-      for (const ep of existingPayouts) {
-        const arr = Array.isArray(ep.itemIdsJson) ? (ep.itemIdsJson as string[]) : [];
-        for (const k of arr) alreadyPaid.add(k);
-      }
-      if (params.itemKeys.find((k) => alreadyPaid.has(k))) {
-        throw Object.assign(new Error('Um ou mais itens já foram incluídos em outro repasse pago.'), { status: 409 });
-      }
-      const [prof] = await tx
-        .select()
-        .from(professionals)
-        .where(and(eq(professionals.id, params.professionalId), eq(professionals.barbershopId, params.barbershopId)))
-        .limit(1);
-      if (!prof) throw Object.assign(new Error('Profissional não encontrado.'), { status: 404 });
-
-      const [commCat] = await tx
-        .select()
-        .from(expenseCategories)
-        .where(and(eq(expenseCategories.barbershopId, params.barbershopId), eq(expenseCategories.type, 'commission')))
-        .limit(1);
-
-      const [entry] = await tx
-        .insert(financialEntries)
-        .values({
-          barbershopId: params.barbershopId,
-          kind: 'payable',
-          categoryId: commCat?.id ?? null,
-          description: `Repasse comissão · ${prof.displayName || prof.name} (${params.periodStart} a ${params.periodEnd})`,
-          counterparty: prof.displayName || prof.name,
-          amountCents: netPayoutCents,
-          paidAmountCents: netPayoutCents,
-          competenceDate: params.periodEnd,
-          dueDate: todayKey,
-          paidDate: todayKey,
-          paymentMethod: params.paymentMethod,
-          recurrence: 'once',
-          status: 'paid',
-          notes: params.notes,
-          isSystemGenerated: true,
-          createdByUserId: params.userId,
-        })
-        .returning();
-
-      const [saved] = await tx
-        .insert(commissionPayouts)
-        .values({
-          barbershopId: params.barbershopId,
-          code: makeErpCode('COM'),
-          professionalId: prof.id,
-          periodStart: params.periodStart,
-          periodEnd: params.periodEnd,
-          grossCents: params.grossCents,
-          cardFeeCents: 0,
-          advanceCents: params.advanceCents,
-          commissionCents: params.commissionCents,
-          netPayoutCents,
-          servicesCount: params.servicesCount,
-          productsCount: params.productsCount,
-          status: 'paid',
-          financialEntryId: entry.id,
-          paymentMethod: params.paymentMethod,
-          notes: params.notes,
-          itemIdsJson: params.itemKeys,
-          paidAt: new Date(),
-          createdByUserId: params.userId,
-        })
-        .returning();
-      return saved;
-    });
-    return {
-      ...payout,
-      legacyId: payout.id,
-      status: (payout.status as CommissionPayoutEntity['status']) || 'paid',
-      itemIdsJson: Array.isArray(payout.itemIdsJson) ? (payout.itemIdsJson as string[]) : [],
-    };
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   return driver.runTransaction(async (tx) => {
@@ -1887,32 +1059,6 @@ export async function resetSandboxOp(
   ctx: DatabaseContext,
   barbershopId: number,
 ): Promise<void> {
-  if (ctx.provider === 'postgres') {
-    await db.transaction(async (tx) => {
-      await tx.delete(commissionPayouts).where(eq(commissionPayouts.barbershopId, barbershopId));
-      await tx.delete(commissionRules).where(eq(commissionRules.barbershopId, barbershopId));
-      await tx.delete(orderPayments).where(eq(orderPayments.barbershopId, barbershopId));
-      await tx.delete(orderItems).where(eq(orderItems.barbershopId, barbershopId));
-      await tx.delete(financialEntries).where(eq(financialEntries.barbershopId, barbershopId));
-      await tx.delete(orders).where(eq(orders.barbershopId, barbershopId));
-      await tx.delete(cashMovements).where(eq(cashMovements.barbershopId, barbershopId));
-      await tx.delete(cashRegisters).where(eq(cashRegisters.barbershopId, barbershopId));
-      await tx.delete(stockMovements).where(eq(stockMovements.barbershopId, barbershopId));
-      await tx.delete(appointments).where(eq(appointments.barbershopId, barbershopId));
-      await tx.delete(giftCards).where(eq(giftCards.barbershopId, barbershopId));
-      await tx.delete(financialGoals).where(eq(financialGoals.barbershopId, barbershopId));
-      await tx.delete(clients).where(eq(clients.barbershopId, barbershopId));
-      await tx.delete(products).where(eq(products.barbershopId, barbershopId));
-      await tx.delete(services).where(eq(services.barbershopId, barbershopId));
-      await tx.delete(professionals).where(eq(professionals.barbershopId, barbershopId));
-      await tx.delete(integrityReports).where(eq(integrityReports.barbershopId, barbershopId));
-      await tx
-        .update(barbershops)
-        .set({ sandboxLastResetAt: new Date(), updatedAt: new Date() })
-        .where(eq(barbershops.id, barbershopId));
-    });
-    return;
-  }
 
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
   const subcols = [
@@ -1992,218 +1138,6 @@ export async function seedSandboxOp(
   const days = resolveSandboxSeedDays(preset, params.days);
   const paidDays = resolveSandboxPaidOffsets(preset, days);
 
-  if (ctx.provider === 'postgres') {
-    await ensureDefaultExpenseCategoriesOp(ctx, shop.id);
-    const cats = await db
-      .select()
-      .from(expenseCategories)
-      .where(eq(expenseCategories.barbershopId, shop.id));
-    const catOp = cats.find((c) => c.name.includes('Aluguel')) ?? cats[0];
-    const catCogs = cats.find((c) => c.type === 'cost_of_goods') ?? cats[0];
-
-    return db.transaction(async (tx) => {
-      const profSeed = [
-        { barbershopId: shop.id, name: 'Lucas Ferreira (Sandbox)', displayName: 'Lucas F.', commissionRate: 50, cardFeeRate: 0, deductCardFee: false, isActive: true, workHoursJson: shop.businessHoursJson },
-        { barbershopId: shop.id, name: 'Rafael Costa (Sandbox)', displayName: 'Rafael C.', commissionRate: 45, cardFeeRate: 0, deductCardFee: false, isActive: true, workHoursJson: shop.businessHoursJson },
-        { barbershopId: shop.id, name: 'Bruno Almeida (Sandbox)', displayName: 'Bruno A.', commissionRate: 50, cardFeeRate: 0, deductCardFee: false, isActive: true, workHoursJson: shop.businessHoursJson },
-      ];
-      if (preset === 'multi_pro') {
-        profSeed.push(
-          { barbershopId: shop.id, name: 'Diego Martins (Sandbox)', displayName: 'Diego M.', commissionRate: 48, cardFeeRate: 0, deductCardFee: false, isActive: true, workHoursJson: shop.businessHoursJson },
-          { barbershopId: shop.id, name: 'Thiago Nogueira (Sandbox)', displayName: 'Thiago N.', commissionRate: 42, cardFeeRate: 0, deductCardFee: false, isActive: true, workHoursJson: shop.businessHoursJson },
-        );
-      }
-      const profs = await tx.insert(professionals).values(profSeed).returning();
-
-      const svcSeed = [
-        { barbershopId: shop.id, name: 'Corte Degradê (Sandbox)', description: 'Corte masculino na régua e navalha', category: 'Cabelo', durationMinutes: 45, priceCents: 6000, defaultCommissionRate: 50, isActive: true, showOnPublic: true },
-        { barbershopId: shop.id, name: 'Barba Completa (Sandbox)', description: 'Toalha quente e navalha', category: 'Barba', durationMinutes: 30, priceCents: 4500, defaultCommissionRate: 50, isActive: true, showOnPublic: true },
-        { barbershopId: shop.id, name: 'Combo Corte + Barba (Sandbox)', description: 'Pacote completo assinatura', category: 'Combos', durationMinutes: 60, priceCents: 9500, defaultCommissionRate: 50, isActive: true, showOnPublic: true },
-        { barbershopId: shop.id, name: 'Hidratação Capilar (Sandbox)', description: 'Tratamento intensivo', category: 'Tratamento', durationMinutes: 30, priceCents: 5000, defaultCommissionRate: 40, isActive: true, showOnPublic: true },
-      ];
-      const svcs = await tx.insert(services).values(svcSeed).returning();
-
-      const prodSeed =
-        preset === 'critical_stock'
-          ? [
-              { barbershopId: shop.id, name: 'Pomada Esgotada Vitrine (Sandbox)', category: 'Finalizadores', description: 'Fixação alta sem brilho', costCents: 2200, priceCents: 5500, stockQuantity: 0, minStock: 3, isActive: true, showOnPublic: true },
-              { barbershopId: shop.id, name: 'Lâmina Interna Oculta (Sandbox)', category: 'Insumos', description: 'Uso interno', costCents: 1200, priceCents: 3500, stockQuantity: 0, minStock: 5, isActive: true, showOnPublic: false },
-              { barbershopId: shop.id, name: 'Óleo para Barba Crítico (Sandbox)', category: 'Barba', description: 'Estoque crítico', costCents: 1800, priceCents: 4800, stockQuantity: 1, minStock: 4, isActive: true, showOnPublic: true },
-            ]
-          : [
-              { barbershopId: shop.id, name: 'Pomada Matte 120g (Sandbox)', category: 'Finalizadores', description: 'Fixação alta sem brilho', costCents: 2200, priceCents: 5500, stockQuantity: 18, minStock: 5, isActive: true, showOnPublic: true },
-              { barbershopId: shop.id, name: 'Óleo para Barba 30ml (Sandbox)', category: 'Barba', description: 'Hidratação e brilho natural', costCents: 1800, priceCents: 4800, stockQuantity: 12, minStock: 4, isActive: true, showOnPublic: true },
-              { barbershopId: shop.id, name: 'Shampoo Mentolado (Sandbox)', category: 'Cuidados', description: 'Uso diário refrescante', costCents: 1500, priceCents: 4200, stockQuantity: 2, minStock: 5, isActive: true, showOnPublic: true },
-            ];
-      const prods = await tx.insert(products).values(prodSeed).returning();
-
-      const clientSeed = [
-        { barbershopId: shop.id, name: 'Gabriel Oliveira (Sandbox)', whatsapp: '(11) 99901-1001', normalizedPhone: '11999011001', preferredProfessionalId: profs[0].id, status: 'active', tagsJson: ['vip'], creditBalanceCents: 3000 },
-        { barbershopId: shop.id, name: 'Matheus Santos (Sandbox)', whatsapp: '(11) 99901-1002', normalizedPhone: '11999011002', preferredProfessionalId: profs[1].id, status: 'active', tagsJson: ['recorrente'], creditBalanceCents: 0 },
-        { barbershopId: shop.id, name: 'Pedro Henrique (Sandbox)', whatsapp: '(11) 99901-1003', normalizedPhone: '11999011003', preferredProfessionalId: profs[2].id, status: 'active', tagsJson: [], creditBalanceCents: 0 },
-        { barbershopId: shop.id, name: 'Thiago Martins (Sandbox)', whatsapp: '(11) 99901-1004', normalizedPhone: '11999011004', preferredProfessionalId: profs[0].id, status: 'active', tagsJson: ['combo'], creditBalanceCents: 0 },
-      ];
-      const cls = await tx.insert(clients).values(clientSeed).returning();
-
-      const apptSeeds = [
-        { code: makeErpCode('SBX'), barbershopId: shop.id, professionalId: profs[0].id, serviceId: svcs[0].id, clientId: cls[0].id, serviceNameSnapshot: svcs[0].name, priceCentsSnapshot: svcs[0].priceCents, durationMinutesSnapshot: svcs[0].durationMinutes, commissionRateSnapshot: 50, cardFeeRateSnapshot: 0, deductCardFeeSnapshot: false, paymentMethod: 'pix', paymentStatus: 'paid', clientName: cls[0].name, clientWhatsapp: cls[0].whatsapp, notes: 'Gerado pelo Sandbox', date: todayKey, startMinutes: 540, endMinutes: 585, effectiveDate: todayKey, effectiveStartMinutes: 540, effectiveCompletedAt: new Date(), status: 'completed', source: 'admin' },
-        { code: makeErpCode('SBX'), barbershopId: shop.id, professionalId: profs[1].id, serviceId: svcs[2].id, clientId: cls[1].id, serviceNameSnapshot: svcs[2].name, priceCentsSnapshot: svcs[2].priceCents, durationMinutesSnapshot: svcs[2].durationMinutes, commissionRateSnapshot: 45, cardFeeRateSnapshot: 0, deductCardFeeSnapshot: false, paymentMethod: 'credit', paymentStatus: 'paid', clientName: cls[1].name, clientWhatsapp: cls[1].whatsapp, notes: 'Gerado pelo Sandbox', date: addDays(todayKey, -1), startMinutes: 600, endMinutes: 660, effectiveDate: addDays(todayKey, -1), effectiveStartMinutes: 600, effectiveCompletedAt: new Date(), status: 'completed', source: 'admin' },
-        { code: makeErpCode('SBX'), barbershopId: shop.id, professionalId: profs[2].id, serviceId: svcs[1].id, clientId: cls[2].id, serviceNameSnapshot: svcs[1].name, priceCentsSnapshot: svcs[1].priceCents, durationMinutesSnapshot: svcs[1].durationMinutes, commissionRateSnapshot: 50, cardFeeRateSnapshot: 0, deductCardFeeSnapshot: false, paymentMethod: 'cash', paymentStatus: 'unpaid', clientName: cls[2].name, clientWhatsapp: cls[2].whatsapp, notes: 'Agendamento futuro p/ homologação de conclusão antecipada', date: addDays(todayKey, 3), startMinutes: 660, endMinutes: 690, status: 'confirmed', source: 'admin' },
-      ];
-      const insertedAppts = await tx.insert(appointments).values(apptSeeds).returning();
-
-      const [openReg] = await tx
-        .insert(cashRegisters)
-        .values({
-          barbershopId: shop.id,
-          code: makeErpCode('CXS'),
-          status: 'open',
-          openedByUserId: userId,
-          openedByName: userName,
-          openingBalanceCents: 20000,
-          openingNotes: 'Fundo inicial gerado pelo gerador de homologação',
-          expectedCashCents: preset === 'divergence' ? 25500 : 28000,
-        })
-        .returning();
-
-      await tx.insert(cashMovements).values([
-        { barbershopId: shop.id, cashRegisterId: openReg.id, type: 'opening', method: 'cash', amountCents: 20000, netAmountCents: 20000, feeCents: 0, settled: true, reason: 'Saldo inicial de abertura (Sandbox)', originOrDest: 'Fundo de caixa', createdByUserId: userId, createdByName: userName },
-        { barbershopId: shop.id, cashRegisterId: openReg.id, type: 'sale_in', method: 'cash', amountCents: 8000, netAmountCents: 8000, feeCents: 0, settled: true, reason: 'Venda balcão dinheiro (Sandbox)', originOrDest: cls[0].name, createdByUserId: userId, createdByName: userName },
-        ...(preset === 'divergence'
-          ? [{ barbershopId: shop.id, cashRegisterId: openReg.id, type: 'bleed', method: 'cash', amountCents: 2500, netAmountCents: 2500, feeCents: 0, settled: true, reason: 'Sangria teste divergência', originOrDest: 'Cofre', createdByUserId: userId, createdByName: userName }]
-          : []),
-      ]);
-
-      for (let idx = 0; idx < paidDays.length; idx++) {
-        const dKey = addDays(todayKey, paidDays[idx]);
-        const svc = svcs[idx % svcs.length];
-        const prod = prods[idx % prods.length];
-        const prof = profs[idx % profs.length];
-        const cl = cls[idx % cls.length];
-        const total = svc.priceCents + prod.priceCents;
-        const [ord] = await tx
-          .insert(orders)
-          .values({
-            barbershopId: shop.id,
-            code: makeErpCode('PDV'),
-            type: 'pos',
-            status: 'paid',
-            clientId: cl.id,
-            clientName: cl.name,
-            professionalId: prof.id,
-            subtotalCents: total,
-            discountCents: 0,
-            totalCents: total,
-            paidCents: total,
-            balanceCents: 0,
-            effectiveDate: dKey,
-            paidAt: new Date(),
-            notes: 'Venda gerada no Sandbox',
-            openedByUserId: userId,
-          })
-          .returning();
-
-        await tx.insert(orderItems).values([
-          { barbershopId: shop.id, orderId: ord.id, itemType: 'service', serviceId: svc.id, professionalId: prof.id, descriptionSnapshot: svc.name, quantity: 1, unitPriceCents: svc.priceCents, costCentsSnapshot: 0, discountCents: 0, totalCents: svc.priceCents, commissionRateSnapshot: 50, commissionFixedCents: 0, commissionCents: roundCents(svc.priceCents * 0.5), commissionRuleSource: 'sandbox_seed' },
-          { barbershopId: shop.id, orderId: ord.id, itemType: 'product', productId: prod.id, professionalId: prof.id, descriptionSnapshot: prod.name, quantity: 1, unitPriceCents: prod.priceCents, costCentsSnapshot: prod.costCents, discountCents: 0, totalCents: prod.priceCents, commissionRateSnapshot: 15, commissionFixedCents: 0, commissionCents: roundCents(prod.priceCents * 0.15), commissionRuleSource: 'sandbox_seed' },
-        ]);
-
-        const method: PaymentMethod = idx % 3 === 0 ? 'pix' : idx % 3 === 1 ? 'credit' : 'cash';
-        const feeCents = method === 'credit' ? roundCents(total * 0.0299) : 0;
-        await tx.insert(orderPayments).values({
-          barbershopId: shop.id,
-          orderId: ord.id,
-          cashRegisterId: openReg.id,
-          method,
-          amountCents: total,
-          appliedPaymentCents: total,
-          tenderedCents: total,
-          changeCents: 0,
-          installments: 1,
-          feeRateBps: method === 'credit' ? 299 : 0,
-          feeCents,
-          netAmountCents: total - feeCents,
-          settlementDays: method === 'credit' ? 30 : 0,
-          expectedSettlementDate: method === 'credit' ? addDays(dKey, 30) : dKey,
-          settlementStatus: method === 'credit' ? 'pending' : 'settled',
-          origin: 'manual',
-          status: 'active',
-          createdByUserId: userId,
-        });
-      }
-
-      const [openTab] = await tx
-        .insert(orders)
-        .values({
-          barbershopId: shop.id,
-          code: makeErpCode('CMD'),
-          type: 'tab',
-          status: 'in_progress',
-          clientId: cls[3].id,
-          clientName: cls[3].name,
-          professionalId: profs[0].id,
-          subtotalCents: svcs[0].priceCents,
-          discountCents: 0,
-          totalCents: svcs[0].priceCents,
-          paidCents: 0,
-          balanceCents: svcs[0].priceCents,
-          effectiveDate: todayKey,
-          notes: 'Comanda em atendimento no Sandbox',
-          openedByUserId: userId,
-        })
-        .returning();
-      await tx.insert(orderItems).values({
-        barbershopId: shop.id,
-        orderId: openTab.id,
-        itemType: 'service',
-        serviceId: svcs[0].id,
-        professionalId: profs[0].id,
-        descriptionSnapshot: svcs[0].name,
-        quantity: 1,
-        unitPriceCents: svcs[0].priceCents,
-        costCentsSnapshot: 0,
-        discountCents: 0,
-        totalCents: svcs[0].priceCents,
-        commissionRateSnapshot: 50,
-        commissionFixedCents: 0,
-        commissionCents: roundCents(svcs[0].priceCents * 0.5),
-        commissionRuleSource: 'sandbox_seed',
-      });
-
-      const entrySeeds: (typeof financialEntries.$inferInsert)[] = [
-        { barbershopId: shop.id, kind: 'payable', categoryId: catCogs?.id ?? null, description: 'Compra pomadas fornecedor (Homologação)', counterparty: 'Distribuidora BarberPro', amountCents: 48000, paidAmountCents: preset === 'delinquency' ? 0 : 48000, competenceDate: addDays(todayKey, -3), dueDate: addDays(todayKey, -1), paidDate: preset === 'delinquency' ? null : addDays(todayKey, -1), paymentMethod: 'pix', status: preset === 'delinquency' ? 'overdue' : 'paid', recurrence: 'once', isSystemGenerated: false, createdByUserId: userId },
-        { barbershopId: shop.id, kind: 'payable', categoryId: catOp?.id ?? null, description: 'Aluguel unidade (Homologação)', counterparty: 'Imobiliária Demo', amountCents: 280000, paidAmountCents: 0, competenceDate: todayKey, dueDate: addDays(todayKey, 10), status: 'pending', recurrence: 'monthly', isSystemGenerated: false, createdByUserId: userId },
-      ];
-      if (preset === 'delinquency') {
-        entrySeeds.push(
-          { barbershopId: shop.id, kind: 'receivable', categoryId: null, description: 'Pacote mensal vencido · Gabriel (Homologação)', counterparty: cls[0].name, amountCents: 18000, paidAmountCents: 0, competenceDate: addDays(todayKey, -15), dueDate: addDays(todayKey, -5), status: 'overdue', recurrence: 'once', isSystemGenerated: false, createdByUserId: userId },
-          { barbershopId: shop.id, kind: 'receivable', categoryId: null, description: 'Saldo pendente venda parcial · Matheus (Homologação)', counterparty: cls[1].name, amountCents: 8600, paidAmountCents: 0, competenceDate: addDays(todayKey, -8), dueDate: addDays(todayKey, -1), status: 'overdue', recurrence: 'once', isSystemGenerated: false, createdByUserId: userId },
-        );
-      }
-      await tx.insert(financialEntries).values(entrySeeds);
-
-      await tx.insert(financialGoals).values({
-        barbershopId: shop.id,
-        scope: 'shop',
-        metric: 'revenue',
-        periodType: 'monthly',
-        periodKey: todayKey.slice(0, 7),
-        targetValue: 1500000,
-        isActive: true,
-      });
-
-      return {
-        professionals: profs.length,
-        services: svcs.length,
-        products: prods.length,
-        clients: cls.length,
-        appointments: insertedAppts.length,
-        orders: paidDays.length + 1,
-        financialEntries: entrySeeds.length,
-        goals: 1,
-      };
-    });
-  }
 
   // Firestore sandbox seeding
   await ensureDefaultExpenseCategoriesOp(ctx, shop.id);
@@ -2522,193 +1456,6 @@ export async function gatherIntegrityInputsOp(
     createdAt: string;
   }>;
 }> {
-  if (ctx.provider === 'postgres') {
-    const [
-      regRows,
-      movRows,
-      ordRows,
-      itemRows,
-      payRows,
-      prodRows,
-      stockMovRows,
-      entryRows,
-      payoutRows,
-      apptRows,
-      clientRows,
-      auditRows,
-    ] = await Promise.all([
-      db.select().from(cashRegisters).where(eq(cashRegisters.barbershopId, barbershopId)),
-      db.select().from(cashMovements).where(eq(cashMovements.barbershopId, barbershopId)),
-      db.select().from(orders).where(eq(orders.barbershopId, barbershopId)),
-      db.select().from(orderItems).where(eq(orderItems.barbershopId, barbershopId)),
-      db.select().from(orderPayments).where(eq(orderPayments.barbershopId, barbershopId)),
-      db.select().from(products).where(eq(products.barbershopId, barbershopId)),
-      db.select().from(stockMovements).where(eq(stockMovements.barbershopId, barbershopId)),
-      db.select().from(financialEntries).where(eq(financialEntries.barbershopId, barbershopId)),
-      db.select().from(commissionPayouts).where(eq(commissionPayouts.barbershopId, barbershopId)),
-      db.select().from(appointments).where(eq(appointments.barbershopId, barbershopId)),
-      db.select().from(clients).where(eq(clients.barbershopId, barbershopId)),
-      db
-        .select({
-          id: auditLogs.id,
-          barbershopId: auditLogs.barbershopId,
-          action: auditLogs.action,
-          entityType: auditLogs.entityType,
-          entityId: auditLogs.entityId,
-        })
-        .from(auditLogs)
-        .where(eq(auditLogs.barbershopId, barbershopId)),
-    ]);
-
-    const itemsByOrd = new Map<number, typeof itemRows>();
-    for (const it of itemRows) {
-      const arr = itemsByOrd.get(it.orderId) || [];
-      arr.push(it);
-      itemsByOrd.set(it.orderId, arr);
-    }
-    const paysByOrd = new Map<number, typeof payRows>();
-    for (const p of payRows) {
-      const arr = paysByOrd.get(p.orderId) || [];
-      arr.push(p);
-      paysByOrd.set(p.orderId, arr);
-    }
-
-    const fullOrders: OrderRecord[] = ordRows.map((o) => ({
-      id: o.id,
-      barbershopId: o.barbershopId,
-      code: o.code,
-      type: o.type === 'pos' ? 'pos' : 'tab',
-      status: o.status as OrderRecord['status'],
-      clientId: o.clientId,
-      clientName: o.clientName,
-      appointmentId: o.appointmentId,
-      professionalId: o.professionalId,
-      professionalName: null,
-      subtotalCents: o.subtotalCents,
-      discountCents: o.discountCents,
-      discountReason: o.discountReason,
-      surchargeCents: o.surchargeCents,
-      tipCents: o.tipCents,
-      taxCents: o.taxCents,
-      totalCents: o.totalCents,
-      paidCents: o.paidCents,
-      refundedCents: o.refundedCents,
-      balanceCents: o.balanceCents,
-      notes: o.notes,
-      cancelReason: o.cancelReason,
-      effectiveDate: o.effectiveDate,
-      paidAt: o.paidAt ? o.paidAt.toISOString() : null,
-      createdAt: o.createdAt.toISOString(),
-      updatedAt: o.updatedAt.toISOString(),
-      items: (itemsByOrd.get(o.id) || []).map((it) => ({
-        id: it.id,
-        orderId: it.orderId,
-        itemType: it.itemType === 'product' ? 'product' : 'service',
-        serviceId: it.serviceId,
-        productId: it.productId,
-        professionalId: it.professionalId,
-        descriptionSnapshot: it.descriptionSnapshot,
-        quantity: it.quantity,
-        unitPriceCents: it.unitPriceCents,
-        costCentsSnapshot: it.costCentsSnapshot,
-        discountCents: it.discountCents,
-        totalCents: it.totalCents,
-        commissionRateSnapshot: it.commissionRateSnapshot,
-        commissionFixedCents: it.commissionFixedCents,
-        commissionCents: it.commissionCents,
-        commissionRuleSource: it.commissionRuleSource,
-        returnedQuantity: it.returnedQuantity,
-        restockedQuantity: it.restockedQuantity,
-      })),
-      payments: (paysByOrd.get(o.id) || []).map((p) => ({
-        id: p.id,
-        orderId: p.orderId,
-        cashRegisterId: p.cashRegisterId,
-        method: p.method as PaymentMethod,
-        amountCents: p.amountCents,
-        appliedPaymentCents: p.appliedPaymentCents,
-        tenderedCents: p.tenderedCents,
-        changeCents: p.changeCents,
-        refundedCents: p.refundedCents,
-        cardBrand: p.cardBrand,
-        cardAcquirer: p.cardAcquirer,
-        installments: p.installments,
-        feeRateBps: p.feeRateBps,
-        anticipationFeeBps: p.anticipationFeeBps,
-        feeCents: p.feeCents,
-        netAmountCents: p.netAmountCents,
-        settlementDays: p.settlementDays,
-        expectedSettlementDate: p.expectedSettlementDate,
-        settlementStatus: p.settlementStatus === 'pending' ? 'pending' : 'settled',
-        origin: p.origin === 'provider' ? 'provider' : 'manual',
-        status: p.status === 'refunded' ? 'refunded' : 'active',
-        refundReason: p.refundReason,
-        paidAt: p.paidAt.toISOString(),
-      })),
-    }));
-
-    const entries: FinancialEntry[] = entryRows.map((e) => ({
-      id: e.id,
-      barbershopId: e.barbershopId,
-      kind: e.kind === 'receivable' ? 'receivable' : 'payable',
-      categoryId: e.categoryId,
-      description: e.description,
-      counterparty: e.counterparty,
-      amountCents: e.amountCents,
-      paidAmountCents: e.paidAmountCents,
-      interestCents: e.interestCents,
-      fineCents: e.fineCents,
-      discountCents: e.discountCents,
-      competenceDate: e.competenceDate,
-      dueDate: e.dueDate,
-      paidDate: e.paidDate,
-      paymentMethod: (e.paymentMethod as PaymentMethod | null) ?? null,
-      recurrence: e.recurrence as FinancialEntry['recurrence'],
-      recurrenceGroupId: e.recurrenceGroupId,
-      recurrenceSeq: e.recurrenceSeq,
-      status: e.status as FinancialEntry['status'],
-      orderId: e.orderId,
-      appointmentId: e.appointmentId,
-      cashRegisterId: e.cashRegisterId,
-      receiptUrl: e.receiptUrl,
-      notes: e.notes,
-      isSystemGenerated: e.isSystemGenerated,
-      createdAt: e.createdAt.toISOString(),
-    }));
-
-    const serializedAppts = apptRows.map((a) => ({
-      ...a,
-      paymentMethod: a.paymentMethod as PaymentMethod,
-      paymentStatus: a.paymentStatus,
-      status: a.status,
-      source: (a.source === 'admin' ? 'admin' : 'public') as 'admin' | 'public',
-      effectiveCompletedAt: a.effectiveCompletedAt ? a.effectiveCompletedAt.toISOString() : null,
-      createdAt: a.createdAt.toISOString(),
-    }));
-
-    const dataset: IntegrityDataset = {
-      barbershopId,
-      todayKey,
-      config,
-      cashRegisters: regRows,
-      cashMovements: movRows,
-      orders: ordRows,
-      orderItems: itemRows,
-      orderPayments: payRows,
-      products: prodRows,
-      stockMovements: stockMovRows,
-      financialEntries: entryRows,
-      commissionPayouts: payoutRows.map((p) => ({
-        ...p,
-        itemIdsJson: Array.isArray(p.itemIdsJson) ? (p.itemIdsJson as string[]) : [],
-      })),
-      appointments: apptRows,
-      clients: clientRows,
-      auditLogs: auditRows,
-    };
-
-    return { dataset, fullOrders, entries, appointments: serializedAppts };
-  }
 
   // Firestore path
   const driver = ctx.firestoreDriver ?? getHomologFirestoreDriver();
