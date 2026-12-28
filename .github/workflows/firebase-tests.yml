@@ -95,6 +95,11 @@ jobs:
       - name: Build frontend and Hostinger server bundle (dist/ + server.js)
         run: npm run build
 
+      - name: Verify Hostinger direct/indirect server.js startup and pre-launch homologation gate
+        run: |
+          node --import tsx --test scripts/hostinger-bootstrap.test.ts
+          node --import tsx --test scripts/homologation-gate.test.ts
+
       - name: Smoke test compiled node server.js (Firestore-only, zero SQL_*, restart persistence)
         env:
           APP_ENV: test

@@ -7,10 +7,10 @@
     "node": ">=24.12.0 <25"
   },
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "tsx start.ts",
     "start": "node server.js",
     "build:web": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js",
+    "build:server": "esbuild start.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js",
     "build:client": "npm run build:web && npm run build:server",
     "build": "npm run build:client",
     "preview": "vite preview",

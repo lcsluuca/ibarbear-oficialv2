@@ -1,9 +1,9 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import type http from 'node:http';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import express, { type Response } from 'express';
+import express, { type Express, type Response } from 'express';
 import { z } from 'zod';
 import { DEFAULT_WEEKLY_SCHEDULE } from './src/database/shared/constants.ts';
 import { DEMO_SLUG, ensureDemoTenant } from './src/db/demo-seed.ts';
@@ -61,8 +61,41 @@ import { resolveStorageProvider } from './src/database/storage/storageProvider.t
 import { ConflictError, ValidationError } from './src/database/validators/databaseValidators.ts';
 import type { WeeklySchedule } from './src/types/index.ts';
 
-const PORT = Number(process.env['PORT'] || 3000);
-const IS_PROD = process.env['NODE_ENV'] === 'production';
+function resolveListenPort(): number {
+  const raw = Number(process.env['PORT'] || 3000);
+  return Number.isFinite(raw) && raw > 0 ? raw : 3000;
+}
+
+function isCompiledJsRuntime(): boolean {
+  try {
+    const pathname = new URL(import.meta.url).pathname.toLowerCase();
+    return pathname.endsWith('.js') || pathname.endsWith('.mjs') || pathname.endsWith('.cjs');
+  } catch {
+    return Boolean(process.argv[1] && !process.argv[1].endsWith('.ts') && !process.argv[1].endsWith('.tsx'));
+  }
+}
+
+function logStartupStage(
+  level: 'info' | 'warn' | 'error' | 'critical',
+  stage: string,
+  details: Record<string, unknown> = {},
+): void {
+  const entry = {
+    ts: new Date().toISOString(),
+    level,
+    category: 'bootstrap',
+    stage,
+    ...details,
+  };
+  const line = JSON.stringify(entry);
+  if (level === 'error' || level === 'critical') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
 
 function serializeUser(u: {
   id: number;
@@ -369,15 +402,44 @@ const weeklyScheduleSchema = z.object({
   '6': dayScheduleSchema,
 });
 
-export async function createApp(options?: { attachVite?: boolean; listen?: boolean }) {
+export interface CreateAppOptions {
+  attachVite?: boolean;
+  listen?: boolean;
+  bootstrapStartedAtMs?: number;
+}
+
+export async function createApp(options?: CreateAppOptions): Promise<Express> {
+  const startedAtMs = options?.bootstrapStartedAtMs ?? Date.now();
+  const attachVite = options?.attachVite ?? true;
+  const shouldListen = options?.listen ?? false;
   const startupCfg = assertStartupEnvironment();
+
+  const isProdNodeEnv = process.env['NODE_ENV'] === 'production';
+  const compiledRuntime = isCompiledJsRuntime();
+  const serveStaticMode = isProdNodeEnv || compiledRuntime || startupCfg.serveStatic;
+
+  if (shouldListen) {
+    logStartupStage('info', 'environment_identified', {
+      appVersion: startupCfg.appVersion,
+      appEnv: startupCfg.appEnv,
+      nodeEnv: process.env['NODE_ENV'] || 'development',
+      databaseProvider: startupCfg.databaseProvider,
+      homologationGateEnabled: startupCfg.homologationGate.enabled,
+      compiledRuntime,
+      serveStaticMode,
+    });
+    logStartupStage('info', 'config_validated', {
+      firebaseProjectId: startupCfg.firebase.projectId || '(default)',
+      firestoreDatabaseId: startupCfg.firebase.databaseId || '(default)',
+      rateLimitStore: startupCfg.rateLimitStore,
+    });
+  }
+
   if (isImplicitCloudRunHomologation(process.env)) {
     console.warn(
       '[startup] Cloud Run container detected without APP_ENV or ALLOW_PRODUCTION_FIRESTORE; running in homologation mode (health/live=200, health/ready reflects real Firestore connectivity). Set APP_ENV=production explicitly to enforce production gate.',
     );
   }
-  const attachVite = options?.attachVite ?? true;
-  const shouldListen = options?.listen ?? true;
 
   const app = express();
   app.set('trust proxy', 1);
@@ -2538,15 +2600,17 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   // -------------------------------------------------------------------------
   // VITE / STATIC SPA SERVING
   // -------------------------------------------------------------------------
-  const isCompiledJsEntry = Boolean(process.argv[1] && !process.argv[1].endsWith('.ts'));
-  const serveStaticMode = IS_PROD || isCompiledJsEntry || startupCfg.serveStatic;
-
   if (attachVite) {
     if (serveStaticMode) {
       const distDir = path.resolve(process.cwd(), 'dist');
       app.use(express.static(distDir, { index: false }));
       app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+        const indexPath = path.join(distDir, 'index.html');
+        if (!fs.existsSync(indexPath)) {
+          res.status(503).send('Aplicação em preparação (artefatos estáticos ausentes).');
+          return;
+        }
+        res.sendFile(indexPath);
       });
     } else {
       const { createServer: createViteServer } = await import('vite');
@@ -2587,23 +2651,75 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
   }
 
   if (shouldListen) {
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`${startupCfg.appDisplayVersion} listening on http://0.0.0.0:${PORT} (${startupCfg.appEnv})`);
+    logStartupStage('info', 'express_initialized', {
+      elapsedMs: Date.now() - startedAtMs,
+    });
+    startHttpServer(app, {
+      port: resolveListenPort(),
+      host: '0.0.0.0',
+      startedAtMs,
+      appDisplayVersion: startupCfg.appDisplayVersion,
+      appEnv: startupCfg.appEnv,
     });
   }
 
   return app;
 }
 
-const isEntryPoint =
-  typeof process !== 'undefined' &&
-  Array.isArray(process.argv) &&
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+let activeHttpServer: http.Server | null = null;
 
-if (isEntryPoint) {
-  createApp().catch((err) => {
-    console.error('Failed to start server:', err);
-    process.exit(1);
+export function startHttpServer(
+  app: Express,
+  options?: {
+    port?: number;
+    host?: string;
+    startedAtMs?: number;
+    appDisplayVersion?: string;
+    appEnv?: string;
+  },
+): http.Server {
+  if (activeHttpServer?.listening) {
+    logStartupStage('warn', 'listen_skipped_already_listening', {
+      port: options?.port ?? resolveListenPort(),
+    });
+    return activeHttpServer;
+  }
+
+  const startedAtMs = options?.startedAtMs ?? Date.now();
+  const listenPort = options?.port ?? resolveListenPort();
+  const host = options?.host ?? '0.0.0.0';
+  const elapsedToListenMs = Date.now() - startedAtMs;
+
+  logStartupStage('info', 'listen_invoked', {
+    host,
+    port: listenPort,
+    elapsedToListenMs,
   });
+
+  const server = app.listen(listenPort, host, () => {
+    logStartupStage('info', 'server_started', {
+      host,
+      port: listenPort,
+      appEnv: options?.appEnv ?? getEnvConfig().appEnv,
+      appDisplayVersion: options?.appDisplayVersion ?? getEnvConfig().appDisplayVersion,
+      elapsedToListeningMs: Date.now() - startedAtMs,
+    });
+  });
+
+  server.on('error', (err) => {
+    logStartupStage('critical', 'startup_error', {
+      host,
+      port: listenPort,
+      error: redactStringSecrets(err instanceof Error ? err.message : String(err)),
+    });
+  });
+
+  server.once('close', () => {
+    if (activeHttpServer === server) {
+      activeHttpServer = null;
+    }
+  });
+
+  activeHttpServer = server;
+  return server;
 }
