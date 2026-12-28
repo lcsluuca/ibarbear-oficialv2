@@ -44,6 +44,10 @@ SESSION_TTL_SECONDS=604800
 SUPERADMIN_SESSION_TTL_SECONDS=14400
 STRICT_ENV_VALIDATION=false
 
+# Pré-lançamento e Homologação Privada (ativo exclusivamente com APP_ENV=homologation)
+# Defina um valor aleatório independente com >= 32 caracteres (ex.: openssl rand -base64 32)
+HOMOLOGATION_ACCESS_PASSWORD=
+
 # ==============================================================================
 # Rate Limiting (exclusivamente Firestore fora de testes)
 # ==============================================================================

@@ -12,6 +12,7 @@ import {
   requireSuperadmin,
   type AuthRequest,
 } from './src/middleware/auth.ts';
+import { createHomologationGateMiddleware } from './src/middleware/homologationGate.ts';
 import {
   assertStartupEnvironment,
   getEnvConfig,
@@ -409,6 +410,12 @@ export async function createApp(options?: { attachVite?: boolean; listen?: boole
     }
     next();
   });
+
+  // -------------------------------------------------------------------------
+  // PRE-LAUNCH & PRIVATE HOMOLOGATION GATE (APP_ENV=homologation only)
+  // Registered strictly BEFORE all functional APIs, auth routes, and SPA/Vite delivery.
+  // -------------------------------------------------------------------------
+  app.use(createHomologationGateMiddleware());
 
   // -------------------------------------------------------------------------
   // HEALTH & HARDENED SUPERADMIN AUTH / OBSERVABILITY (IBARBEAR 3.2.2)

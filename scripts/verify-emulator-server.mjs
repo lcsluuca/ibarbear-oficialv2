@@ -11,11 +11,14 @@
  * 4. After restarting server.js cleanly, the persisted client and session are still readable via GET /api/clients.
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 const PORT = Number(process.env.SMOKE_PORT || 3199);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const EXPECTED_VERSION = '4.0.0-beta.9';
+const HOMOLOGATION_ACCESS_PASSWORD =
+  process.env.HOMOLOGATION_ACCESS_PASSWORD || crypto.randomBytes(24).toString('hex');
 
 function buildFirestoreOnlyEnv() {
   const env = { ...process.env };
@@ -50,7 +53,25 @@ function buildFirestoreOnlyEnv() {
       process.env.SESSION_SIGNING_SECRET || 'ci-only-ephemeral-signing-secret-min-32-chars!!',
     ADMIN_MFA_ENCRYPTION_KEY:
       process.env.ADMIN_MFA_ENCRYPTION_KEY || 'ci-only-ephemeral-mfa-key-minimum-32-chars!!',
+    HOMOLOGATION_ACCESS_PASSWORD,
   };
+}
+
+function extractCookiePair(res, cookieName) {
+  const list =
+    typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : res.headers.get('set-cookie')
+        ? [res.headers.get('set-cookie')]
+        : [];
+  for (const raw of list) {
+    if (!raw) continue;
+    const firstPart = raw.split(';')[0]?.trim() || '';
+    if (firstPart.startsWith(`${cookieName}=`)) {
+      return firstPart;
+    }
+  }
+  return '';
 }
 
 async function waitForHealth(timeoutMs = 15000) {
@@ -113,6 +134,7 @@ async function main() {
 
   let s1 = startServer('boot-1');
   let token = '';
+  let homologCookie = '';
   let createdClientId = 0;
   try {
     await waitForHealth();
@@ -120,14 +142,44 @@ async function main() {
     assert.equal(live.status, 'ok');
     assert.equal(live.version, EXPECTED_VERSION);
 
-    const readyRes = await fetch(`${BASE_URL}/api/health/ready`);
+    // Unauthenticated visitor sees pre-launch page and gets 403 on protected APIs
+    const prelaunchRes = await fetch(`${BASE_URL}/`);
+    assert.equal(prelaunchRes.status, 200);
+    const prelaunchHtml = await prelaunchRes.text();
+    assert.match(prelaunchHtml, /Estamos preparando uma nova/);
+
+    const blockedReadyRes = await fetch(`${BASE_URL}/api/health/ready`);
+    assert.equal(blockedReadyRes.status, 403);
+
+    const blockedClientsRes = await fetch(`${BASE_URL}/api/clients`);
+    assert.equal(blockedClientsRes.status, 403);
+
+    // Legitimate homologation gate authentication
+    const gateLoginRes = await fetch(`${BASE_URL}/api/homologation/login`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-requested-with': 'KorteSPA',
+      },
+      body: JSON.stringify({ password: HOMOLOGATION_ACCESS_PASSWORD }),
+    });
+    assert.equal(gateLoginRes.status, 200, 'Expected /api/homologation/login 200');
+    homologCookie = extractCookiePair(gateLoginRes, 'ibarbear_homolog_session');
+    assert.ok(homologCookie.startsWith('ibarbear_homolog_session='), 'Expected homologation session cookie');
+
+    const readyRes = await fetch(`${BASE_URL}/api/health/ready`, {
+      headers: { cookie: homologCookie },
+    });
     const ready = await readyRes.json();
     assert.equal(readyRes.status, 200, `Expected 200 from /api/health/ready, got ${readyRes.status}: ${JSON.stringify(ready)}`);
     assert.equal(ready.version, EXPECTED_VERSION);
     assert.equal(ready.databaseProvider, 'firestore');
     assert.equal(ready.checks.database, 'ok');
 
-    const demoRes = await fetch(`${BASE_URL}/api/auth/demo`, { method: 'POST' });
+    const demoRes = await fetch(`${BASE_URL}/api/auth/demo`, {
+      method: 'POST',
+      headers: { cookie: homologCookie },
+    });
     assert.equal(demoRes.status, 200, 'Expected /api/auth/demo 200');
     const demo = await demoRes.json();
     token = demo.token;
@@ -137,6 +189,7 @@ async function main() {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        cookie: homologCookie,
         authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
@@ -156,8 +209,16 @@ async function main() {
   let s2 = startServer('boot-2');
   try {
     await waitForHealth();
-    const listRes = await fetch(`${BASE_URL}/api/clients`, {
+    const unauthClientsRes = await fetch(`${BASE_URL}/api/clients`, {
       headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(unauthClientsRes.status, 403, 'Expected /api/clients 403 without homologation session');
+
+    const listRes = await fetch(`${BASE_URL}/api/clients`, {
+      headers: {
+        cookie: homologCookie,
+        authorization: `Bearer ${token}`,
+      },
     });
     assert.equal(listRes.status, 200, `Expected GET /api/clients 200 after restart, got ${listRes.status}`);
     const body = await listRes.json();

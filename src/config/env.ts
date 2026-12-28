@@ -22,6 +22,7 @@ const rawEnvSchema = z.object({
   SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 30).optional().default(60 * 60 * 24 * 7),
   SUPERADMIN_SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24).optional().default(60 * 60 * 4),
   ADMIN_MFA_ENCRYPTION_KEY: z.string().optional().default(''),
+  HOMOLOGATION_ACCESS_PASSWORD: z.string().optional().default(''),
   STRICT_ENV_VALIDATION: z.string().optional().default('false'),
 
   // Superadmin (public claim permanently disabled in 4.0.0-beta.9)
@@ -99,6 +100,13 @@ export interface EnvironmentConfig {
     mfaKeyConfigured: boolean;
     mfaKeyMatchesSessionSecret: boolean;
     mfaEncryptionKey: string;
+  };
+  homologationGate: {
+    enabled: boolean;
+    passwordConfigured: boolean;
+    passwordMinLength: 32;
+    password: string;
+    cookieTtlSeconds: 43200;
   };
   superadmin: {
     passcodeConfigured: boolean;
@@ -292,6 +300,8 @@ export function loadEnvironmentConfig(
   const fbAuthEmulatorHost = parsed.FIREBASE_AUTH_EMULATOR_HOST.trim();
   const allowProductionFirestore = parseBool(parsed.ALLOW_PRODUCTION_FIRESTORE, false);
   const inMemoryTestEnabled = parseBool(envObj['ALLOW_IN_MEMORY_FIRESTORE_TEST'], false);
+  const homologPassword = parsed.HOMOLOGATION_ACCESS_PASSWORD.trim();
+  const homologPasswordConfigured = homologPassword.length >= 32;
 
   return {
     appVersion: APP_VERSION,
@@ -316,6 +326,13 @@ export function loadEnvironmentConfig(
       mfaKeyConfigured,
       mfaKeyMatchesSessionSecret,
       mfaEncryptionKey,
+    },
+    homologationGate: {
+      enabled: isHomologation,
+      passwordConfigured: homologPasswordConfigured,
+      passwordMinLength: 32,
+      password: homologPassword,
+      cookieTtlSeconds: 43200,
     },
     superadmin: {
       passcodeConfigured: Boolean(parsed.SUPERADMIN_PASSCODE.trim()),
@@ -462,6 +479,11 @@ export function getEnvironmentReadiness(cfg: EnvironmentConfig = getEnvConfig())
   }
   if (cfg.mercadoPago.accessTokenConfigured && !cfg.mercadoPago.collectorIdConfigured) {
     warnings.push('MERCADOPAGO_COLLECTOR_ID não configurado: validação explícita da conta recebedora pendente.');
+  }
+  if (cfg.isHomologation && !cfg.homologationGate.passwordConfigured) {
+    warnings.push(
+      'HOMOLOGATION_ACCESS_PASSWORD ausente ou menor que 32 caracteres: acesso privado à homologação permanece bloqueado.',
+    );
   }
 
   let transactionalEmailMode: 'smtp' | 'sandbox_outbox' | 'unconfigured_blocked' = 'sandbox_outbox';
