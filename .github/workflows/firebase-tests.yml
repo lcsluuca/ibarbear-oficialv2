@@ -16,11 +16,8 @@ jobs:
     env:
       APP_ENV: test
       DATABASE_PROVIDER: firestore
-      FIREBASE_PROJECT_ID: demo-ibarbear
-      FIRESTORE_DATABASE_ID: (default)
       FIREBASE_PLAN_MODE: spark
       FIREBASE_EDITION: standard
-      REQUIRE_EMULATOR: 'true'
       SESSION_SIGNING_SECRET: ci-only-ephemeral-signing-secret-min-32-chars!!
       ADMIN_MFA_ENCRYPTION_KEY: ci-only-ephemeral-mfa-key-minimum-32-chars-sep!
 
@@ -54,29 +51,58 @@ jobs:
           npm run rules:lint
 
       - name: Run unit tests
+        env:
+          APP_ENV: test
+          DATABASE_PROVIDER: firestore
+          ALLOW_IN_MEMORY_FIRESTORE_TEST: 'true'
+          REQUIRE_EMULATOR: 'false'
         run: npm run test:unit
 
       - name: Run adapter & production gate regression tests
+        env:
+          APP_ENV: test
+          DATABASE_PROVIDER: firestore
+          ALLOW_IN_MEMORY_FIRESTORE_TEST: 'true'
+          REQUIRE_EMULATOR: 'false'
         run: |
           npm run test:admin-query
           npm run test:production-gate
 
-      - name: Run Firestore HTTP integration & empty-DB E2E tests
+      - name: Run Firestore HTTP integration & empty-DB E2E tests (in-memory ACID engine)
+        env:
+          APP_ENV: test
+          DATABASE_PROVIDER: firestore
+          ALLOW_IN_MEMORY_FIRESTORE_TEST: 'true'
+          REQUIRE_EMULATOR: 'false'
         run: |
           npm run test:phase2
           npm run test:empty-firestore
 
       - name: Run CT-141..CT-200 inside official Auth + Firestore Emulators (demo-ibarbear)
+        env:
+          APP_ENV: test
+          DATABASE_PROVIDER: firestore
+          FIREBASE_PROJECT_ID: demo-ibarbear
+          FIRESTORE_DATABASE_ID: '(default)'
+          REQUIRE_EMULATOR: 'true'
+          ALLOW_IN_MEMORY_FIRESTORE_TEST: 'false'
         run: |
           npx --yes firebase-tools@15.39.0 emulators:exec \
             --project demo-ibarbear \
             --only auth,firestore \
-            "REQUIRE_EMULATOR=true FIREBASE_PROJECT_ID=demo-ibarbear FIRESTORE_DATABASE_ID='(default)' npm run test:ct141-200"
+            "npm run test:ct141-200"
 
       - name: Build frontend and Hostinger server bundle (dist/ + server.js)
         run: npm run build
 
       - name: Smoke test compiled node server.js (Firestore-only, zero SQL_*, restart persistence)
+        env:
+          APP_ENV: test
+          DATABASE_PROVIDER: firestore
+          FIREBASE_PROJECT_ID: demo-ibarbear
+          FIRESTORE_DATABASE_ID: '(default)'
+          REQUIRE_EMULATOR: 'true'
+          ALLOW_IN_MEMORY_FIRESTORE_TEST: 'false'
         run: |
           env -u SQL_HOST -u SQL_PORT -u SQL_DB_NAME -u SQL_USER -u SQL_PASSWORD -u SQL_ADMIN_USER -u SQL_ADMIN_PASSWORD \
             npx --yes firebase-tools@15.39.0 emulators:exec \
