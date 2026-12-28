@@ -20,6 +20,7 @@ firebase-applet-config.json
 .env.*
 !.env.example
 !.env.hostinger.firestore.example
+!hostinger.firestore.example
 !package-lock.json
 !firebase.json
 !firestore.rules

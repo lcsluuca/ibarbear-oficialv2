@@ -1,0 +1,102 @@
+# ==============================================================================
+# iBarbear Studio 4.0.0-beta.9 — Variáveis de Ambiente Hostinger (Node.js 24.x)
+# Arquitetura exclusiva: Firebase Cloud Firestore (SEM segredos reais)
+# ==============================================================================
+
+# Ambiente inicial recomendado para validação real: HOMOLOGAÇÃO
+# (Somente mude APP_ENV=production e ALLOW_PRODUCTION_FIRESTORE=true após aprovação formal)
+NODE_ENV=production
+APP_ENV=homologation
+PORT=3000
+APP_URL=https://hml.ibarbear.com
+ALLOWED_ORIGINS=https://hml.ibarbear.com
+COOKIE_SAMESITE=lax
+SERVE_STATIC=true
+
+# ==============================================================================
+# Banco de Dados Exclusivo: Firebase Cloud Firestore
+# ==============================================================================
+DATABASE_PROVIDER=firestore
+FIREBASE_PROJECT_ID=ibarbear
+FIRESTORE_DATABASE_ID=(default)
+FIREBASE_PLAN_MODE=spark
+FIREBASE_EDITION=standard
+FIREBASE_REGION=southamerica-east1
+
+# Autenticação do backend (escolha UMA opção; nunca use Owner/Editor ou contas compartilhadas):
+# Opção A: variáveis diretas da conta dedicada com apenas roles/datastore.user
+FIREBASE_CLIENT_EMAIL=
+FIREBASE_PRIVATE_KEY=
+# Opção B: caminho para arquivo JSON fora do repositório
+GOOGLE_APPLICATION_CREDENTIALS=
+
+# Travas de segurança (mantenha false durante a homologação)
+ALLOW_PRODUCTION_FIRESTORE=false
+ALLOW_REAL_FIREBASE_SMOKE_TEST=false
+
+# ==============================================================================
+# Segurança de Sessões e MFA (OBRIGATÓRIO >= 32 caracteres aleatórios e independentes)
+# Gere dois valores diferentes com: openssl rand -hex 32
+# ==============================================================================
+SESSION_SIGNING_SECRET=
+ADMIN_MFA_ENCRYPTION_KEY=
+SESSION_TTL_SECONDS=604800
+SUPERADMIN_SESSION_TTL_SECONDS=14400
+STRICT_ENV_VALIDATION=false
+
+# ==============================================================================
+# Rate Limiting (exclusivamente Firestore fora de testes)
+# ==============================================================================
+RATE_LIMIT_STORE=firestore
+
+# ==============================================================================
+# Firebase Authentication (chaves PÚBLICAS opcionais para Login Google no frontend)
+# Defina ANTES de executar `npm run build` caso deseje habilitar Login com Google
+# ==============================================================================
+VITE_FIREBASE_API_KEY=
+VITE_FIREBASE_AUTH_DOMAIN=
+VITE_FIREBASE_PROJECT_ID=ibarbear
+VITE_FIREBASE_APP_ID=
+VITE_FIREBASE_STORAGE_BUCKET=
+VITE_FIREBASE_MESSAGING_SENDER_ID=
+
+# ==============================================================================
+# Superadministrador (endpoint público /api/superadmin/claim sempre bloqueado)
+# Provisione exclusivamente via CLI local:
+#   npm run admin:provision -- --confirm-owner --email SEU_EMAIL --name "Seu Nome" --enable-mfa
+# ==============================================================================
+PRIMARY_ADMIN_EMAIL=
+
+# ==============================================================================
+# E-mail Transacional (SMTP)
+# ==============================================================================
+EMAIL_PROVIDER=smtp
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=
+SMTP_PASSWORD=
+SMTP_FROM_NAME=iBarbear Studio
+SMTP_FROM_EMAIL=
+
+# ==============================================================================
+# Pagamentos (Mercado Pago)
+# ==============================================================================
+MERCADOPAGO_ACCESS_TOKEN=
+MERCADOPAGO_WEBHOOK_SECRET=
+MERCADOPAGO_COLLECTOR_ID=
+MERCADOPAGO_WEBHOOK_TOLERANCE_SECONDS=900
+
+# ==============================================================================
+# Armazenamento de Imagens (fora do Firestore — nunca Base64 bruto)
+# ==============================================================================
+STORAGE_PROVIDER=local
+STORAGE_LOCAL_DIR=./storage/uploads
+STORAGE_MAX_UPLOAD_BYTES=5242880
+
+# ==============================================================================
+# Monitoramento Interno de Cotas Spark (alertas 50% / 70% / 85% / 95%)
+# ==============================================================================
+SPARK_DAILY_READ_LIMIT=50000
+SPARK_DAILY_WRITE_LIMIT=20000
+SPARK_DAILY_DELETE_LIMIT=20000
