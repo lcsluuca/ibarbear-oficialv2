@@ -45,6 +45,8 @@ SUPERADMIN_SESSION_TTL_SECONDS=14400
 STRICT_ENV_VALIDATION=false
 
 # Pré-lançamento e Homologação Privada (ativo exclusivamente com APP_ENV=homologation)
+# PRELAUNCH_ENABLED=true (ou ausente) mantém a página "Em breve"; false libera o site mantendo travas internas
+PRELAUNCH_ENABLED=true
 # Defina um valor aleatório independente com >= 32 caracteres (ex.: openssl rand -base64 32)
 HOMOLOGATION_ACCESS_PASSWORD=
 

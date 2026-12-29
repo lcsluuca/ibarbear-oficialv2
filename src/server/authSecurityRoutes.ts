@@ -841,11 +841,11 @@ export function registerAuthSecurityRoutes(app: Express, deps: AuthSecurityRoute
     }
   });
 
-  // Authenticated Sandbox-only simulated email inspector (NEVER exposed in production)
+  // Authenticated Sandbox-only simulated email inspector (NEVER exposed in production or public homologation)
   app.get('/api/sandbox/email-outbox', requireAuth, async (req: AuthRequest, res) => {
     const cfg = getEnvConfig();
-    if (cfg.isProduction) {
-      res.status(403).json({ error: 'Caixa simulada indisponível em produção.' });
+    if (cfg.isProduction || (cfg.isHomologation && !cfg.homologationGate.enabled)) {
+      res.status(403).json({ error: 'Caixa simulada indisponível neste modo.' });
       return;
     }
     const messages = getSandboxEmailOutbox(req.authUser!.email);

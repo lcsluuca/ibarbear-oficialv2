@@ -288,4 +288,65 @@ describe('Hostinger & Node 24 Bootstrap Compatibility (4.0.0-beta.9)', () => {
       await stopChild(child);
     }
   });
+
+  it('4. Indirect startup with APP_ENV=homologation and PRELAUNCH_ENABLED=false serves landing while locking private & ready APIs', async () => {
+    const serverJsUrl = pathToFileURL(path.resolve(process.cwd(), 'server.js')).href;
+    const port = await getFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const wrapperScript = `
+      const url = ${JSON.stringify(serverJsUrl)};
+      await import(url);
+    `;
+
+    const child = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', wrapperScript],
+      {
+        env: buildRuntimeEnv(port, {
+          NODE_ENV: 'production',
+          APP_ENV: 'homologation',
+          ALLOW_PRODUCTION_FIRESTORE: 'false',
+          PRELAUNCH_ENABLED: 'false',
+        }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+
+    let stdout = '';
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+
+    try {
+      const { elapsedWallMs, json: liveJson } = await waitForLive(baseUrl, 3000);
+      assert.equal(liveJson.status, 'ok');
+      assert.ok(elapsedWallMs < 3000, `Expected startup < 3000ms, got ${elapsedWallMs}ms`);
+
+      await new Promise((r) => setTimeout(r, 80));
+      const events = parseBootstrapLogs(stdout);
+      assert.equal(events.filter((e) => e.stage === 'listen_invoked').length, 1);
+
+      const rootRes = await fetch(`${baseUrl}/`);
+      assert.equal(rootRes.status, 200);
+      assert.equal(rootRes.headers.get('x-robots-tag'), 'noindex, nofollow, noarchive');
+      const rootHtml = await rootRes.text();
+      assert.match(rootHtml, /<div id="root"><\/div>/);
+      assert.ok(!rootHtml.includes('Estamos preparando uma nova'));
+
+      const statusRes = await fetch(`${baseUrl}/api/homologation/status`);
+      assert.equal(statusRes.status, 200);
+      assert.deepEqual(await statusRes.json(), {
+        enabled: false,
+        prelaunchEnabled: false,
+        authenticated: false,
+      });
+
+      const readyAnon = await fetch(`${baseUrl}/api/health/ready`);
+      assert.equal(readyAnon.status, 401);
+
+      const workspaceAnon = await fetch(`${baseUrl}/api/workspace`);
+      assert.equal(workspaceAnon.status, 401);
+    } finally {
+      await stopChild(child);
+    }
+  });
 });

@@ -22,6 +22,7 @@ const rawEnvSchema = z.object({
   SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 30).optional().default(60 * 60 * 24 * 7),
   SUPERADMIN_SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24).optional().default(60 * 60 * 4),
   ADMIN_MFA_ENCRYPTION_KEY: z.string().optional().default(''),
+  PRELAUNCH_ENABLED: z.string().optional(),
   HOMOLOGATION_ACCESS_PASSWORD: z.string().optional().default(''),
   STRICT_ENV_VALIDATION: z.string().optional().default('false'),
 
@@ -103,6 +104,7 @@ export interface EnvironmentConfig {
   };
   homologationGate: {
     enabled: boolean;
+    prelaunchEnabled: boolean;
     passwordConfigured: boolean;
     passwordMinLength: 32;
     password: string;
@@ -300,6 +302,7 @@ export function loadEnvironmentConfig(
   const fbAuthEmulatorHost = parsed.FIREBASE_AUTH_EMULATOR_HOST.trim();
   const allowProductionFirestore = parseBool(parsed.ALLOW_PRODUCTION_FIRESTORE, false);
   const inMemoryTestEnabled = parseBool(envObj['ALLOW_IN_MEMORY_FIRESTORE_TEST'], false);
+  const prelaunchEnabled = parseBool(parsed.PRELAUNCH_ENABLED, true);
   const homologPassword = parsed.HOMOLOGATION_ACCESS_PASSWORD.trim();
   const homologPasswordConfigured = homologPassword.length >= 32;
 
@@ -328,7 +331,8 @@ export function loadEnvironmentConfig(
       mfaEncryptionKey,
     },
     homologationGate: {
-      enabled: isHomologation,
+      enabled: isHomologation && prelaunchEnabled,
+      prelaunchEnabled,
       passwordConfigured: homologPasswordConfigured,
       passwordMinLength: 32,
       password: homologPassword,
@@ -480,7 +484,7 @@ export function getEnvironmentReadiness(cfg: EnvironmentConfig = getEnvConfig())
   if (cfg.mercadoPago.accessTokenConfigured && !cfg.mercadoPago.collectorIdConfigured) {
     warnings.push('MERCADOPAGO_COLLECTOR_ID não configurado: validação explícita da conta recebedora pendente.');
   }
-  if (cfg.isHomologation && !cfg.homologationGate.passwordConfigured) {
+  if (cfg.homologationGate.enabled && !cfg.homologationGate.passwordConfigured) {
     warnings.push(
       'HOMOLOGATION_ACCESS_PASSWORD ausente ou menor que 32 caracteres: acesso privado à homologação permanece bloqueado.',
     );

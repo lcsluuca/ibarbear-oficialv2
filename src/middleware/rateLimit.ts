@@ -140,38 +140,42 @@ export async function checkRateLimit(
 
 export function createRateLimitMiddleware(policy: RateLimitPolicy) {
   return async (req: CorrelatedRequest, res: Response, next: NextFunction): Promise<void> => {
-    const outcome = await checkRateLimit(policy, req);
-    res.setHeader('X-RateLimit-Limit', String(policy.maxHits));
-    res.setHeader('X-RateLimit-Remaining', String(outcome.remaining));
+    try {
+      const outcome = await checkRateLimit(policy, req);
+      res.setHeader('X-RateLimit-Limit', String(policy.maxHits));
+      res.setHeader('X-RateLimit-Remaining', String(outcome.remaining));
 
-    if (!outcome.allowed) {
-      res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
-      logStructured({
-        level: 'warn',
-        category: 'rate_limit',
-        correlationId: req.correlationId,
-        route: req.originalUrl?.split('?')[0] || req.path,
-        method: req.method,
-        statusCode: 429,
-        message: `Rate limit excedido no bucket ${policy.bucket}`,
-        details: {
-          bucket: policy.bucket,
-          hits: outcome.hits,
+      if (!outcome.allowed) {
+        res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
+        logStructured({
+          level: 'warn',
+          category: 'rate_limit',
+          correlationId: req.correlationId,
+          route: req.originalUrl?.split('?')[0] || req.path,
+          method: req.method,
+          statusCode: 429,
+          message: `Rate limit excedido no bucket ${policy.bucket}`,
+          details: {
+            bucket: policy.bucket,
+            hits: outcome.hits,
+            retryAfterSeconds: outcome.retryAfterSeconds,
+          },
+          persist: true,
+        });
+        res.status(429).json({
+          code: 'RATE_LIMITED',
           retryAfterSeconds: outcome.retryAfterSeconds,
-        },
-        persist: true,
-      });
-      res.status(429).json({
-        code: 'RATE_LIMITED',
-        retryAfterSeconds: outcome.retryAfterSeconds,
-        error:
-          policy.message ||
-          `Muitas tentativas em sequência. Aguarde ${outcome.retryAfterSeconds} segundos e tente novamente.`,
-      });
-      return;
-    }
+          error:
+            policy.message ||
+            `Muitas tentativas em sequência. Aguarde ${outcome.retryAfterSeconds} segundos e tente novamente.`,
+        });
+        return;
+      }
 
-    next();
+      next();
+    } catch (err) {
+      next(err);
+    }
   };
 }
 

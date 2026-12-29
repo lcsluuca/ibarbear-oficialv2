@@ -12,6 +12,7 @@ import { logStructured, maskEmail } from '../lib/logger.ts';
 import {
   createPersistedSession,
   hashPassword,
+  isCallerSuperadmin,
   PRIMARY_ADMIN_EMAIL,
   requireSuperadmin,
   revokeAllAdminSessions,
@@ -19,6 +20,7 @@ import {
   verifyPassword,
   type AuthRequest,
 } from '../middleware/auth.ts';
+import { hasValidHomologationSession } from '../middleware/homologationGate.ts';
 import { createRateLimitMiddleware, RATE_LIMIT_POLICIES } from '../middleware/rateLimit.ts';
 import { evaluatePasswordStrength } from '../utils/scheduling.ts';
 import {
@@ -48,8 +50,20 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
     });
   });
 
-  app.get('/api/health/ready', async (_req, res) => {
+  app.get('/api/health/ready', async (req: AuthRequest, res) => {
     const currentCfg = getEnvConfig();
+    const allowViaGate =
+      currentCfg.isTest ||
+      (currentCfg.homologationGate.enabled && hasValidHomologationSession(req, currentCfg));
+
+    if (!allowViaGate) {
+      let allowed = false;
+      await requireSuperadmin(req, res, () => {
+        allowed = true;
+      });
+      if (!allowed) return;
+    }
+
     const readiness = getEnvironmentReadiness(currentCfg);
     const fsHealth = await checkFirestoreHealth(2500);
     const configStatus =
@@ -76,18 +90,31 @@ export function registerHealthAndSuperadminRoutes(app: Express) {
   // -------------------------------------------------------------------------
   // SUPERADMIN AUTH & MFA (AUD-16)
   // -------------------------------------------------------------------------
-  app.get('/api/superadmin/status', async (_req, res) => {
+  app.get('/api/superadmin/status', async (req, res) => {
     try {
       const currentCfg = getEnvConfig();
       const ctx = getDatabaseContext();
-      const [accounts, legacyHash] = await Promise.all([
+      const [accounts, legacyHash, callerIsAdmin] = await Promise.all([
         ctx.superadmin.listAccounts(),
         ctx.platformConfig.getValue(SUPERADMIN_HASH_KEY),
+        isCallerSuperadmin(req),
       ]);
 
       const hasIndividualAdmins = accounts.some((a) => a.isActive);
       const viaEnv = currentCfg.superadmin.passcodeConfigured;
       const configured = hasIndividualAdmins || viaEnv || Boolean(legacyHash);
+      const revealEnvironmentMeta =
+        currentCfg.isTest ||
+        callerIsAdmin ||
+        (currentCfg.homologationGate.enabled && hasValidHomologationSession(req, currentCfg));
+
+      if (!revealEnvironmentMeta) {
+        res.json({
+          configured,
+          allowPublicClaim: false,
+        });
+        return;
+      }
 
       res.json({
         configured,

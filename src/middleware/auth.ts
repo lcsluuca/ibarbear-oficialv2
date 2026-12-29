@@ -541,3 +541,24 @@ export const requireSuperadmin = async (
     next();
   });
 };
+
+export async function isCallerSuperadmin(req: Request): Promise<boolean> {
+  const authHeader = req.headers.authorization;
+  let token: string | null = null;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice('Bearer '.length).trim();
+  } else {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+    }
+  }
+  if (!token) return false;
+  try {
+    const resolved = await resolveUserFromToken(token);
+    if (!resolved) return false;
+    return Boolean(resolved.isSuperadminToken || resolved.user.role === 'superadmin');
+  } catch {
+    return false;
+  }
+}

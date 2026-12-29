@@ -162,6 +162,15 @@ export function revokeHomologationToken(
   revokedHomologJtis.set(payload.jti, payload.exp);
 }
 
+export function hasValidHomologationSession(
+  req: Request,
+  cfg: EnvironmentConfig = getEnvConfig(),
+): boolean {
+  if (!cfg.homologationGate.enabled) return false;
+  const cookies = parseCookieHeader(req.headers.cookie);
+  return Boolean(verifyHomologationToken(cookies[HOMOLOGATION_COOKIE_NAME], cfg));
+}
+
 function isRequestHttps(req: Request): boolean {
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
     .split(',')[0]
@@ -360,11 +369,18 @@ export function createHomologationGateMiddleware() {
     const normPath = safeNormalizePath(req.path);
     const method = req.method.toUpperCase();
 
-    // When NOT in homologation mode, completely bypass the pre-launch gate,
-    // except keeping /api/homologation/status honest so nothing leaks.
-    if (!cfg.isHomologation) {
+    // When pre-launch gate is disabled (e.g., APP_ENV=production or PRELAUNCH_ENABLED=false),
+    // bypass the pre-launch screen and password prompt while keeping homologation non-indexable.
+    if (!cfg.homologationGate.enabled) {
+      if (cfg.isHomologation) {
+        applyNoIndexAndNoStore(res, false);
+      }
       if (normPath === '/api/homologation/status' && (method === 'GET' || method === 'HEAD')) {
-        res.status(200).json({ enabled: false, authenticated: false });
+        res.status(200).json({
+          enabled: false,
+          prelaunchEnabled: cfg.homologationGate.prelaunchEnabled,
+          authenticated: false,
+        });
         return;
       }
       if (normPath.startsWith('/api/homologation/')) {

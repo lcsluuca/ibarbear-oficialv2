@@ -48,6 +48,7 @@ const SAVED_ENV_KEYS = [
   'SESSION_SIGNING_SECRET',
   'ADMIN_MFA_ENCRYPTION_KEY',
   'HOMOLOGATION_ACCESS_PASSWORD',
+  'PRELAUNCH_ENABLED',
   'STRICT_ENV_VALIDATION',
   'REQUIRE_EMULATOR',
 ];
@@ -100,9 +101,10 @@ async function listenExpress(app: express.Express): Promise<{ baseUrl: string; c
     close: () => {
       if (closed) return Promise.resolve();
       closed = true;
-      return new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve())),
-      );
+      return new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+        server.closeAllConnections?.();
+      });
     },
   };
 }
@@ -558,10 +560,154 @@ describe('Pre-Launch & Private Homologation Gate (4.0.0-beta.9)', () => {
 
     const statusRes = await fetch(`${srv.baseUrl}/api/homologation/status`);
     assert.equal(statusRes.status, 200);
-    assert.deepEqual(await statusRes.json(), { enabled: false, authenticated: false });
+    assert.deepEqual(await statusRes.json(), {
+      enabled: false,
+      prelaunchEnabled: true,
+      authenticated: false,
+    });
 
     const loginRes = await fetch(`${srv.baseUrl}/api/homologation/login`, { method: 'POST' });
     assert.equal(loginRes.status, 404);
+
+    await srv.close();
+  });
+
+  it('13. PRELAUNCH_ENABLED absent or true in APP_ENV=homologation keeps pre-launch gate active', async () => {
+    for (const prelaunchValue of [undefined, 'true'] as const) {
+      setTestEnv({
+        NODE_ENV: 'production',
+        APP_ENV: 'homologation',
+        SERVE_STATIC: 'false',
+        DATABASE_PROVIDER: 'firestore',
+        ALLOW_PRODUCTION_FIRESTORE: 'false',
+        FIREBASE_PROJECT_ID: 'ibarbear',
+        FIRESTORE_DATABASE_ID: '(default)',
+        SESSION_SIGNING_SECRET: SESSION_SECRET,
+        ADMIN_MFA_ENCRYPTION_KEY: MFA_KEY,
+        HOMOLOGATION_ACCESS_PASSWORD: STRONG_HOMOLOG_PASSWORD,
+        PRELAUNCH_ENABLED: prelaunchValue,
+      });
+
+      const cfg = assertStartupEnvironment();
+      assert.equal(cfg.isHomologation, true);
+      assert.equal(cfg.homologationGate.prelaunchEnabled, true);
+      assert.equal(cfg.homologationGate.enabled, true);
+
+      const app = await createApp({ attachVite: false, listen: false });
+      const srv = await listenExpress(app);
+      serversToClose.push(srv.close);
+
+      const rootRes = await fetch(`${srv.baseUrl}/`);
+      assert.equal(rootRes.status, 200);
+      assert.match(await rootRes.text(), /Estamos preparando uma nova/);
+
+      const clientsRes = await fetch(`${srv.baseUrl}/api/clients`);
+      assert.equal(clientsRes.status, 403);
+      assert.equal(((await clientsRes.json()) as { code?: string }).code, 'HOMOLOGATION_ACCESS_REQUIRED');
+
+      const liveRes = await fetch(`${srv.baseUrl}/api/health/live`);
+      assert.equal(liveRes.status, 200);
+
+      await srv.close();
+    }
+  });
+
+  it('14. PRELAUNCH_ENABLED=false in APP_ENV=homologation disables only pre-launch while preserving auth, tenant isolation & diagnostics protection', async () => {
+    const hasDist = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+    setTestEnv({
+      NODE_ENV: 'production',
+      APP_ENV: 'homologation',
+      SERVE_STATIC: hasDist ? 'true' : 'false',
+      DATABASE_PROVIDER: 'firestore',
+      ALLOW_PRODUCTION_FIRESTORE: 'false',
+      FIREBASE_PROJECT_ID: 'ibarbear',
+      FIRESTORE_DATABASE_ID: '(default)',
+      SESSION_SIGNING_SECRET: SESSION_SECRET,
+      ADMIN_MFA_ENCRYPTION_KEY: MFA_KEY,
+      PRELAUNCH_ENABLED: 'false',
+    });
+
+    const cfg = assertStartupEnvironment();
+    assert.equal(cfg.isHomologation, true);
+    assert.equal(cfg.isProduction, false);
+    assert.equal(cfg.homologationGate.prelaunchEnabled, false);
+    assert.equal(cfg.homologationGate.enabled, false);
+    assert.equal(cfg.allowProductionFirestore, false);
+
+    const app = await createApp({ attachVite: hasDist, listen: false });
+    const srv = await listenExpress(app);
+    serversToClose.push(srv.close);
+
+    // Commercial landing & public SPA routes bypass pre-launch while preserving non-indexable header
+    if (hasDist) {
+      for (const publicPage of ['/', '/auth', '/b/barbearia-exemplo', '/agendar']) {
+        const pageRes = await fetch(`${srv.baseUrl}${publicPage}`);
+        assert.equal(pageRes.status, 200, `Expected 200 on ${publicPage}`);
+        assert.equal(pageRes.headers.get('x-robots-tag'), 'noindex, nofollow, noarchive');
+        const html = await pageRes.text();
+        assert.ok(!html.includes('Estamos preparando uma nova'), `Pre-launch leaked on ${publicPage}`);
+        assert.match(html, /<div id="root"><\/div>/);
+      }
+    }
+
+    // Homologation endpoints reflect disabled gate and refuse login/logout
+    const statusRes = await fetch(`${srv.baseUrl}/api/homologation/status`);
+    assert.equal(statusRes.status, 200);
+    assert.deepEqual(await statusRes.json(), {
+      enabled: false,
+      prelaunchEnabled: false,
+      authenticated: false,
+    });
+
+    const hmlLogin = await fetch(`${srv.baseUrl}/api/homologation/login`, { method: 'POST' });
+    assert.equal(hmlLogin.status, 404);
+
+    // Public liveness stays available
+    const liveRes = await fetch(`${srv.baseUrl}/api/health/live`);
+    assert.equal(liveRes.status, 200);
+
+    // Normal auth endpoints pass pre-launch gate (never blocked by 403 HOMOLOGATION_ACCESS_REQUIRED)
+    const confirmChangeRes = await fetch(`${srv.baseUrl}/api/auth/confirm-email-change`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(confirmChangeRes.status, 400);
+
+    for (const authEndpoint of [
+      { url: '/api/auth/login', body: {} },
+      { url: '/api/auth/register', body: {} },
+      { url: '/api/auth/forgot-password', body: {} },
+    ]) {
+      const authRes = await fetch(`${srv.baseUrl}${authEndpoint.url}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(authEndpoint.body),
+      });
+      assert.notEqual(authRes.status, 403, `Pre-launch gate must NOT block ${authEndpoint.url}`);
+      const bodyText = await authRes.text();
+      assert.ok(!bodyText.includes('HOMOLOGATION_ACCESS_REQUIRED'));
+    }
+
+    // Public shop route passes pre-launch gate (never returns HOMOLOGATION_ACCESS_REQUIRED)
+    const pubShopRes = await fetch(`${srv.baseUrl}/api/public/shop/inexistente`);
+    assert.notEqual(pubShopRes.status, 403);
+
+    // Private APIs, internal readiness, sandbox inspector & superadmin endpoints stay locked (401)
+    for (const protectedPath of [
+      '/api/workspace',
+      '/api/clients',
+      '/api/finance/overview',
+      '/api/health/ready',
+      '/api/sandbox/email-outbox',
+      '/api/superadmin/overview',
+      '/api/superadmin/system-health',
+      '/api/superadmin/system-logs',
+      '/api/superadmin/firestore/quota',
+    ]) {
+      const res = await fetch(`${srv.baseUrl}${protectedPath}`);
+      assert.equal(res.status, 401, `Expected 401 on ${protectedPath} for anonymous caller`);
+    }
 
     await srv.close();
   });
